@@ -1,0 +1,12 @@
+{
+  "profile": "strict",
+  "rules": [
+    {"id": "A004", "level": "gate"},
+    {"id": "P003", "level": "gate"}
+  ],
+  "seams": [
+    {"file": "src/endpoint/inlet.zig", "rules": ["A009"], "reason": "the one place where an endpoint's datagrams are received"},
+    {"file": "src/endpoint/system.zig", "rules": ["P007"], "reason": "the socket options an endpoint sets: std's Io has none, and std.posix.setsockopt holds a value the system refuses for unreachable"},
+    {"file": "src/endpoint/control.zig", "rules": ["P007"], "reason": "how far apart a system lays control data: a number of std.c's, and no call"}
+  ]
+}

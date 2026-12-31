@@ -1,0 +1,29 @@
+.{
+    .name = .jumpgate,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x4e8e27556c3f82de,
+    .paths = .{ "build.zig", "build.zig.zon", "src", "docs/design.md", "README.md", "CHANGELOG.md", "LICENSE" },
+    .dependencies = .{
+        .aegis = .{
+            .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.7.0#fb7df57451b6b8e753ede69f61a803c04eea054e",
+            .hash = "aegis-0.7.0-rsxoui1IEgApoDllnN_VPRdbMe7LYm2hLSEkaT7HtLno",
+        },
+        .cloak = .{
+            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.28.0#2d7467be5bfce73427f5c89c1bfd0f60dfa2be2e",
+            .hash = "cloak-0.28.0-9onwcS_rjADm0b_pfJxAcf7bgH3lB_ozoJaVCZfOCz41",
+        },
+    },
+    .dev_dependencies = .{
+        .shakedown = .{
+            .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.11.0#d05613a8c09b7247e22fd6b85ea745d596ff228c",
+            .hash = "shakedown-0.11.0-BR8U4-rzJwDEJvOC3zgB6VopjUc96zF5qt0oCDVq_Jh7",
+        },
+    },
+    .tools = .{
+        .preflight = .{
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.27.3#2a2ea521caee79aca62598e73f0bdd8c28af015b",
+            .hash = "preflight-0.27.3-LX1ZwlhGSwCsa1TtpI-hIB6CO2oGaQBAsbKIGbI01J1e",
+        },
+    },
+}

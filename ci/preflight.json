@@ -1,0 +1,58 @@
+{
+  "site": {"description": "QUIC for Zig, from the bytes up: the wire format, a connection without I/O, and endpoints over any std.Io", "category": "networking", "license": "MIT"},
+  "policy": "family",
+  "test_dependencies": [
+    "shakedown"
+  ],
+  "layout_exceptions": {},
+  "docs": {
+    "zig build docs -- client": {
+      "source": "examples/usage.zig",
+      "region": "client",
+      "imports": [
+        "jumpgate"
+      ]
+    },
+    "zig build docs -- datagram": {
+      "source": "examples/usage.zig",
+      "region": "datagram",
+      "imports": [
+        "jumpgate"
+      ]
+    },
+    "zig build docs -- early": {
+      "source": "examples/usage.zig",
+      "region": "early",
+      "imports": [
+        "cloak",
+        "jumpgate"
+      ]
+    },
+    "zig build docs -- frames": {
+      "source": "examples/usage.zig",
+      "region": "frames",
+      "imports": [
+        "jumpgate"
+      ]
+    },
+    "zig build docs -- resume": {
+      "source": "examples/usage.zig",
+      "region": "resume",
+      "imports": [
+        "cloak",
+        "jumpgate"
+      ]
+    },
+    "zig build docs -- server": {
+      "source": "examples/usage.zig",
+      "region": "server",
+      "imports": [
+        "cloak",
+        "jumpgate"
+      ]
+    }
+  },
+  "shipped": {
+    "docs/design.md": "The design, linked from the README: the layers, and the rules by which bytes from a peer are read, which a consumer reads beside the source."
+  }
+}
