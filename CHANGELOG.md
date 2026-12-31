@@ -6,6 +6,8 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - `jumpgate.wire`: the bytes of QUIC version 1, read and written without memory of its own, a clock or keys.
