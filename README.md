@@ -3,13 +3,13 @@
 QUIC for Zig, built from the bytes up: for game servers, and for any protocol that wants streams and datagrams on one
 encrypted connection. Four layers are here:
 
-- `wire` reads and writes the packets, frames, packet numbers and transport parameters of QUIC version 1 (RFC 8999 and
-  RFC 9000), and the DATAGRAM frames of RFC 9221.
+- `wire` reads and writes the packets, frames, packet numbers and transport parameters of QUIC versions 1 and 2 (RFC 8999,
+  RFC 9000 and RFC 9369), and the DATAGRAM frames of RFC 9221.
 - `connection` is one connection, of a client or a server, without I/O: datagrams and the time go in and come out. It has
   the handshake, streams both ways with flow control, datagrams with urgency, expiry and reports, loss detection
   (RFC 9002), CUBIC with HyStart++ and pacing (RFC 9438, RFC 9406), key updates, and closing.
 - `dispatch` says which connection a datagram belongs to, without I/O. It meets a server's new clients, makes and reads
-  Retry tokens, and answers other versions, clients there is no room for and packets of connections that are gone.
+  Retry tokens, and answers versions it does not speak, clients there is no room for and packets of connections that are gone.
 - `endpoint` is all of it over a UDP socket and any `std.Io`: connections that are made and accepted, streams with a
   reader and a writer, datagrams. Two tasks serve it, however many connections there are, and one socket is client and
   server at once.
@@ -19,6 +19,12 @@ tries a fresh socket by itself, and a player who leaves the Wi-Fi for the phone 
 Packets become as large as the path carries, up to 1472 bytes, on a socket that forbids fragments, and go with ECN marks
 on one that tells of them. A client that comes back may send before the handshake is done (0-RTT), where the program at
 either end wrote the word for it; datagrams never do.
+
+Both ends speak versions 1 and 2 of QUIC, version 1 first unless `versions` says otherwise. A server takes its client over to
+the version it likes better within the handshake (RFC 9368), and a client whose server does not speak its first version
+connects in the other, a round trip later. Tokens and sessions are good for their own version alone. A server that is to
+resume sessions of version 2 needs `Accept.tickets_v2`, a ring of keys besides the one in `tls`. Where the version changed in
+the handshake no session is kept for the next connection.
 
 ## Install
 
@@ -371,6 +377,8 @@ A connection without I/O, `jumpgate.connection.Connection`:
 | `next()` | What the application should hear: `connected`, `readable`, `writable`, `finished`, `closed` and the rest of `Event` |
 | `request()`, `provide(now, request, answer)` | What the handshake needs from the application: a chain verified, a signature, a server's choice |
 | `info()` | What was agreed, and which pinned key the peer has |
+| `Settings.versions`, `version()` | The versions spoken, the best first; the one the connection goes on in |
+| `Ending.other_version`, `Client.after_negotiation` | The server speaks another version of the client's, and not this one; the next connection begins in it, and holds the server to its list |
 | `Options.early`, `openEarly(direction)` | Data before the handshake is done, for a client that comes back: at a client the word for it, at a server its guard, and whether an address that is not proven yet will do |
 | `wantsToken()`, `giveToken(bytes)` | Whether a server's client is to have a token for its next connection, and that: `Dispatch.addressToken` makes one |
 | `newToken()`, `Client.token` | What the server gave, once the event `token` says so; what the next connection brings |
@@ -405,6 +413,8 @@ Over a socket, `jumpgate.Endpoint`, `Connection` and `Stream`:
 | `Endpoint.bind(gpa, io, &address, options)`, `adopt(gpa, io, socket, abilities, options)` | Starts on an address, or on a socket the program made, with what that was set to do |
 | `Options.interface` | Sends by one network interface: on Linux, macOS and Windows, `error.OptionUnsupported` elsewhere |
 | `endpoint.connect(io, &address, options)`, `accept(io)` | A connection, once its handshake is done; the next client |
+| `Options.versions`, `Connect.versions`, `connection.version(io)` | The versions clients are met in and those a client speaks, the best first; the one a connection goes on in |
+| `Accept.tickets_v2` | The keys of the sessions of version 2. Without them there are none |
 | `error.NetworkUnreachable` | `connect` was told by the system that nothing can go to that address: try the server's next one, or this one again after a moment, as the machine may be changing its network |
 | `incoming.accept(io, options)`, `retry`, `refuse(io, words)`, `ignore` | What becomes of a client. The handshake runs on the calling task |
 | `connection.open(io, opening)`, `accept(io, direction)` | A stream of this end's, `.{}` for one both ways, and the next of the peer's |
@@ -477,7 +487,6 @@ An error of `Packets` drops a packet. An error of `Frames` or `Parameters` close
 
 ## Limits
 
-- **Version 1 only.** A packet of another version gives its connection ids and nothing more.
 - **Slices lie in the datagram** they were read from. Connection ids and reset tokens are values.
 - **A datagram is changed in place** when a header's mask is taken off.
 - **A repeat of a transport parameter jumpgate does not know** is not noticed.
@@ -513,7 +522,6 @@ An error of `Packets` drops a packet. An error of `Frames` or `Parameters` close
 jumpgate is the transport: connections, streams and datagrams. What goes over them is the program's.
 
 - No HTTP/3.
-- No version 2 of QUIC (RFC 9369): a client that offers it is told of version 1.
 - No qlog. `sending()`, `census(io)` and `Handshake.failure` say how a connection fares and why none came.
 - No connection over several paths at once (multipath QUIC). A client goes over from one to another.
 - No congestion control but CUBIC.
@@ -543,17 +551,18 @@ read, and so are examples with bytes changed. `bay test --fuzz` searches the pro
 Two connections are joined in memory by a network that delays, loses, doubles and reorders datagrams from a seed, in a
 time the test gives. Over it the suite sends streams and datagrams both ways, changes keys, closes, breaks each rule a peer
 could break, and lets memory run out at every allocation. The client's port and address change in the middle of a game,
-and strangers send copies of its packets from elsewhere. The packets of RFC 9001 appendix A.3 and A.5 are sealed and
-opened.
+and strangers send copies of its packets from elsewhere. The packets of RFC 9001 appendix A.3 and A.5, and those
+of RFC 9369 appendix A, are sealed and opened.
 
 Endpoints run on shakedown's simulated network, through a forwarder with the delay, rate and queue of the QUIC interop
 runner, in its cases between two of our own ends: handshake, transfer, longrtt, chacha20, multiplexing, retry,
-versionnegotiation, keyupdate, handshakeloss, transferloss, handshakecorruption, transfercorruption, blackhole, ipv6 and
+versionnegotiation, v2, keyupdate, handshakeloss, transferloss, handshakecorruption, transfercorruption, blackhole, ipv6 and
 goodput. A test holds that a connection that runs allocates nothing for a datagram.
 
 It has been run against [quic-go](https://github.com/quic-go/quic-go) 0.67, as client and as server, with and without a
 Retry: 500 streams, 20 MiB both ways, key updates, datagrams, stopped and reset streams, a client that goes over to another
-socket, resumption with early data, and a client that offers version 2 first. No other implementation has been tried.
+socket, resumption with early data, and a client that offers version 2 first. That was before jumpgate spoke version 2,
+which is tested between two of our own ends alone. No other implementation has been tried.
 
 ## Licence
 

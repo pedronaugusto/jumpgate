@@ -6,6 +6,37 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- `dispatch.Dispatch.addressToken`, `endpoint.Tokens.put` and `endpoint.Tokens.take` take the version of QUIC the token is
+  for.
+- `connection.Server` has to be given the version of the client's first packet, which `dispatch.Arrival`
+  (`dispatch.Dispatch.Arrival`) says. `dispatch.Dispatch`, `wire.packet.Sealed` and `wire.packet.Retry` have a version too.
+- `connection.Ending` has the case `other_version`, which a `switch` without `else` needs an arm for.
+- A client that chose a version it does not list is `error.ChosenVersionNotListed`, in `wire.Parameters.Invalid`,
+  `wire.Parameters.Error`, `wire.Parameters.read`, `wire.Parameters.write` and `wire.Parameters.codeOf`, in
+  `connection.Connection.InitError` and `connection.Connection.init`, and in `endpoint.BeginError`, `endpoint.ConnectError`,
+  `Endpoint.ConnectError` (`endpoint.Endpoint.ConnectError`), `Endpoint.connect` (`endpoint.Endpoint.connect`),
+  `endpoint.Incoming.accept`, `Hub.BeginError`, `Hub.ConnectError`, `Hub.connect` and `Hub.accept`.
+- That one and `error.VersionMismatch` are in `connection.Fault.Error`, `connection.Fault.PeerError`,
+  `connection.Fault.codeOf`, `connection.Fault.ofParameters` and `connection.Ending.fault`.
+- `wire.Parameters.max_encoded_len` is larger.
+- Address tokens and files of `Tokens.save` from 0.1.0 are not taken any more: a client is asked once more for proof of its
+  address, and `Tokens.load` says `error.InvalidTokens`.
+
+### Added
+
+- Version 2 of QUIC (RFC 9369), and the choice between it and version 1 within the handshake or from a server's list
+  (RFC 9368): `endpoint.Options.versions`, `Connect.versions`, `connection.Options.Settings.versions`, each a
+  `wire.VersionOrder`. Both ends speak both and like version 1 better.
+- `endpoint.Connection.version` and `connection.Connection.version`: the version a connection goes on in.
+- `endpoint.Accept.tickets_v2`: the ring for sessions of version 2, which are kept apart from those of version 1.
+- `wire.Parameters.version_information`, `wire.SpokenVersion`, and a `version` in the headers `wire.packet` reads and writes.
+
+### Changed
+
+- A packet of a version that is not spoken is answered with both versions, or those `endpoint.Options.versions` has.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

@@ -29,11 +29,11 @@ works on.
 
 Inside `src/wire/`, lowest first:
 
-- `varint.zig`, `code.zig`, `version.zig`: variable-length integers, error codes, versions.
+- `varint.zig`, `code.zig`, `version.zig`: variable-length integers, error codes, versions and the order of those spoken.
 - `Cursor.zig`: reads fields off the front of untrusted bytes.
 - `stream.zig`, `ConnectionId.zig`, `ResetToken.zig`, `packet/number.zig`: the values packets and frames are made of.
 - `invariant.zig`: what RFC 8999 says of every version.
-- `packet.zig`: packets of version 1. `ack.zig`: what an ACK frame holds.
+- `packet.zig`: packets of versions 1 and 2. `ack.zig`: what an ACK frame holds.
 - `frame.zig`, `Parameters.zig`: frames and transport parameters.
 
 ## Bytes from a peer
@@ -82,6 +82,9 @@ The order of unmasking is the RFC's: `sample`, a mask from the layer with keys, 
 so that there is always a sample, and puts it before the frames: behind a STREAM or DATAGRAM frame that has no length it
 would be read as that frame's data, and `Draft` does not know which frames were written.
 
+A long header's type bits mean something else in each version (RFC 9369 §3.2), so a header that is read or written has its
+version. A packet of a version that is not spoken is `unsupported`, with its two ids and nothing more.
+
 ## Packet numbers
 
 `truncate` follows erratum 9281 to RFC 9000 appendix A.2: the algorithm as printed takes one byte too few when 2^7,
@@ -123,9 +126,9 @@ into another; what one needs of another is passed to it.
 | `PacketSize`, `Marks`, `Strikes` | how large a packet the path carries; whether it keeps ECN's marks; rounds of losses in a row |
 | `Sent`, `Builder` | the packets in flight of one space and what was in each; one packet while it is filled |
 | `Recovery` | the three spaces' numbers, loss, probes |
-| `Keyring` | the packet keys, key phases, the limits of use |
+| `Keyring` | the packet keys and the version they are of, key phases, the limits of use |
 | `SendBuffer`, `Assembler` | a row of bytes on its way out, and one put together |
-| `Handshaking` | cloak's handshake, the CRYPTO bytes of its three levels, and what is remembered for early data |
+| `Handshaking` | cloak's handshake, the CRYPTO bytes of its three levels, which version it comes to, and what is remembered for early data |
 | `Stream`, `Streams` | one stream; all of them, with their limits, credit and order |
 | `Datagrams` | both queues of datagrams, and the reports |
 | `PeerIds`, `LocalIds` | the ids the peer gave to send to, and those this end gave it |
@@ -386,6 +389,43 @@ one in a packet, and only a flood meets a bound.
 handshake is complete at both ends, though a server has their keys before. Those with early data wait for the client's
 hello, and at a server that takes none they are dropped as they come.
 
+## Versions
+
+Versions 1 and 2 (RFC 9000, RFC 9369) differ in the numbers of their long headers' types, and in the salt and labels of their
+keys. Everything else is the same, so a connection has one `version`, and one code for both.
+
+**Which ones** each end speaks, and which it likes best, is a `wire.VersionOrder`. Both ends have version 1 first and
+version 2 after it unless the program says otherwise. RFC 9369 does not mean version 2 to replace version 1, and a connection can do
+nothing more in it; it is there so that the network between does not come to rely on version 1's bytes. A client's first
+packet is best in the version the server most probably reads, as another costs a round trip where it does not.
+
+**Within the handshake** (RFC 9368 §2.3): a client begins in the first version of its order and lists all of them in the
+transport parameter `version_information`. The server takes the first of its own order that the client has too, answers in
+that, and names it in its own parameter. No round trip is added. Until the server has read the client's parameters it
+reads Initial packets of both versions. The client goes over with the first Initial packet of the other version that opens,
+and then reads no more of the first. Handshake and 1-RTT packets are of the version agreed on alone, 0-RTT packets and a Retry
+of the first. A server that has to ask for a second hello does so before cloak hands it the client's parameters, and stays in
+the version the client began in.
+
+**With a round trip more** (RFC 9368 §2.1): a server that does not speak the version of a client's first packet answers with
+all it does speak. The connection then ends with `other_version`, which names the first of the client's order that is in the
+list. `Endpoint.connect` begins another in that one, with what is left of the handshake's time. A list that names the version
+it answers is ignored, as is any that comes after another packet of the server's. A second attempt follows no list. With
+early data `connect` has returned by then, and its streams are the program's, so there is no second attempt: the program
+hears `other_version` and connects again without the word.
+
+**Against a downgrade** (RFC 9368 §4): anybody on the way can write such a list, and the handshake proves the parameters. So
+the client compares. The version the server names must be the one its packets have, and after a list the client chooses once
+more, from what the server now says it speaks: where that is another version than the one it was led to, the connection closes
+with VERSION_NEGOTIATION_ERROR. A server without the parameter counts as one of version 1 alone.
+
+**What is kept for later is for one version** (RFC 9369 §5). The server's tokens are sealed with the version, and
+`endpoint.Tokens` gives one out only for a connection that begins in it. Tickets are cloak's, which is not told the version.
+So jumpgate keeps them apart from outside: a client's sessions of version 2 are under another name in the same cache, and
+a server seals the tickets of version 2 with a ring of their own, `tickets_v2`, without which it gives none. Both are chosen
+when the handshake is made, by the version the client began in. Where the handshake then comes to the other, the server gives no
+ticket, and a client keeps none.
+
 ## Coming back
 
 A client that was here before goes on with its session (RFC 8446 §2.2, RFC 9001 §4.5). It is cloak's work: the client's
@@ -502,7 +542,8 @@ ends that forgot each other fall silent.
 
 **Tokens** are sealed with XChaCha20-Poly1305, whose nonce is long enough to be drawn at random by every endpoint that
 shares the secret. A Retry's is good for one address and port, for the id that Retry gave and for 15 seconds, and holds
-the id the client first sent to. One for a later connection is good for the address from any port. A Retry's that does
+the id the client first sent to. One for a later connection is good for the address from any port. Either is good in one
+version alone: a Retry's in that of the packet it answers, the other in that its connection came to. A Retry's that does
 not hold is refused with INVALID_TOKEN; any other is as if there were none, as RFC 9000 §8.1.3 has it.
 
 An endpoint gives each client one once the handshake is done, and another once the client is proven to be elsewhere. It
@@ -531,8 +572,8 @@ its packet is opened, with the keys anybody can make of its id, and sealed again
 costs two rounds of a cipher and nothing that stays. Every answer is smaller than what it answers. Those that are not a
 Retry share so many a second. A Retry does not, because that is how a client gets in while somebody floods the port.
 
-**Another protocol's datagrams** are told by the second bit of the first byte (RFC 9443), which every packet of version 1
-sets: STUN, DTLS and RTP are given back as `foreign`. TURN's channels set it too, and cannot share a port with this.
+**Another protocol's datagrams** are told by the second bit of the first byte (RFC 9443), which every packet of versions 1
+and 2 sets: STUN, DTLS and RTP are given back as `foreign`. TURN's channels set it too, and cannot share a port with this.
 
 ## An endpoint
 
