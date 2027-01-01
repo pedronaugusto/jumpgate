@@ -21,6 +21,10 @@ follow [Semantic Versioning](https://semver.org/).
 - That one and `error.VersionMismatch` are in `connection.Fault.Error`, `connection.Fault.PeerError`,
   `connection.Fault.codeOf`, `connection.Fault.ofParameters` and `connection.Ending.fault`.
 - `wire.Parameters.max_encoded_len` is larger.
+- `wire.Frame` (`wire.frame.Frame`) has the case `reset_stream_at`, and `error.ReliableSizeTooLarge` is in
+  `wire.frame.Error`, `wire.frame.Unencodable`, `wire.frame.codeOf`, `wire.Frame.write` (`wire.frame.Frame.write`) and
+  `wire.Frames.next` (`wire.frame.Frames.next`), and with `error.ResetCodeChanged` in
+  `connection.Fault.Error`.
 - Address tokens and files of `Tokens.save` from 0.1.0 are not taken any more: a client is asked once more for proof of its
   address, and `Tokens.load` says `error.InvalidTokens`.
 
@@ -32,6 +36,11 @@ follow [Semantic Versioning](https://semver.org/).
 - `endpoint.Connection.version` and `connection.Connection.version`: the version a connection goes on in.
 - `endpoint.Accept.tickets_v2`: the ring for sessions of version 2, which are kept apart from those of version 1.
 - `wire.Parameters.version_information`, `wire.SpokenVersion`, and a `version` in the headers `wire.packet` reads and writes.
+- A reset that still delivers the beginning of a stream (draft-ietf-quic-reliable-stream-reset-11):
+  `connection.Connection.resetStreamAt`, for what was `.written` so far or so many `.bytes`. The
+  end that gets it offers it with `StreamLimits.reset_at`; without that the call fails with `ResetAtUnsupported`.
+- `wire.Parameters.reset_stream_at`, the frame `wire.Frame.reset_stream_at`, and `takes_reset_stream_at` in the rules of
+  `wire.Frames`.
 
 ### Changed
 

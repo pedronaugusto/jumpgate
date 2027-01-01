@@ -53,6 +53,8 @@ active_connection_id_limit: ConnectionIdLimit = .literal(2),
 max_datagram_frame_size: u62 = 0,
 /// The version the sender chose, and those it speaks. Null from one that does not say.
 version_information: ?VersionInformation = null,
+/// Whether the sender takes RESET_STREAM_AT frames (draft-ietf-quic-reliable-stream-reset-11 §3).
+reset_stream_at: bool = false,
 
 /// What an end says of its versions (RFC 9368 §3).
 pub const VersionInformation = struct {
@@ -153,9 +155,10 @@ pub fn remembered(parameters: *const Parameters) Parameters {
 }
 
 /// The most bytes `write` takes for what `remembered` gives.
-pub const max_remembered_len = 2 * 2 + 10 * (1 + 1 + varint.max_len) + 2;
+pub const max_remembered_len = 2 * 2 + 10 * (1 + 1 + varint.max_len) + 2 * 2;
 
-/// Whether all a client may have used of what it `remembered` holds: no limit is lower (§7.4.1, and RFC 9221 §3).
+/// Whether all a client may have used of what it `remembered` holds: no limit is lower (§7.4.1, and RFC 9221 §3), and
+/// RESET_STREAM_AT frames are still taken.
 pub fn holds(parameters: *const Parameters, before: *const Parameters) bool {
     if (parameters.active_connection_id_limit.compare(before.active_connection_id_limit) == .lt) return false;
     if (parameters.initial_max_data < before.initial_max_data) return false;
@@ -164,6 +167,7 @@ pub fn holds(parameters: *const Parameters, before: *const Parameters) bool {
     if (parameters.initial_max_stream_data_uni < before.initial_max_stream_data_uni) return false;
     if (parameters.initial_max_streams_bidi.compare(before.initial_max_streams_bidi) == .lt) return false;
     if (parameters.initial_max_streams_uni.compare(before.initial_max_streams_uni) == .lt) return false;
+    if (before.reset_stream_at and !parameters.reset_stream_at) return false;
     return parameters.max_datagram_frame_size >= before.max_datagram_frame_size;
 }
 
@@ -218,6 +222,7 @@ const Id = enum(u62) {
     initial_source_connection_id = 0x0f,
     retry_source_connection_id = 0x10,
     version_information = 0x11,
+    reset_stream_at = 0x1d,
     max_datagram_frame_size = 0x20,
     _,
 };
@@ -306,6 +311,7 @@ fn readValue(parameters: *Parameters, id: Id, value: *Cursor) Error!void {
         .initial_source_connection_id => parameters.initial_source_connection_id = try readId(value),
         .retry_source_connection_id => parameters.retry_source_connection_id = try readId(value),
         .version_information => parameters.version_information = try .read(value),
+        .reset_stream_at => parameters.reset_stream_at = true,
         .max_datagram_frame_size => parameters.max_datagram_frame_size = try readNumber(value),
         _ => {},
     }
@@ -345,6 +351,7 @@ fn writeValue(parameters: *const Parameters, id: Id, w: *Io.Writer) Io.Writer.Er
             try information.write(w);
             return true;
         },
+        .reset_stream_at => return parameters.reset_stream_at,
         .max_datagram_frame_size => return writeNumber(w, parameters.max_datagram_frame_size, 0),
         _ => return false,
     }

@@ -274,9 +274,27 @@ memory or less, but only while the connection's streams have more than 64 KiB in
 theirs, and a reader or a peer that keeps up costs no call to the allocator. Each doubling needs new bytes and each
 halving that three quarters were read, so a byte is copied a bounded number of times.
 
-A reset is heard at once and ends the data that was unread. A stream counts against the limit until its end or its reset
+A reset is heard at once and ends the data that was unread, unless it promises some of it. A stream counts against the limit until its end or its reset
 is acknowledged and the application has heard of its end. One that is held (`hold`) counts until it is let go: whoever
 wakes tasks by stream asks about a stream later than the event came.
+
+**A reset can leave a stream its beginning** (draft-ietf-quic-reliable-stream-reset-11), for a header that has to arrive
+though the rest is given up. `resetStreamAt` promises what was written so far, or less of it. The send buffer is cut
+there: what lies below is sent until it is acknowledged, what lies above is forgotten. Everything written has its credit
+already, so the final size, the farthest byte that went or was promised, is always within the peer's limits. A later
+call can promise less, never more, and a plain reset or the peer's STOP_SENDING takes all of it back. The code and the
+final size stay those of the first reset, as the draft wants. Each frame that was sent is noted with its reliable size,
+so an ACK of an older one that promised more does not end the stream.
+
+The reader gets the promised bytes, and only then hears of the reset: `fate` is `open` and there is no event until the
+last of them is read. What came past them is thrown away and its credit given back at once, though the draft would let it
+be read: so a reader sees the same bytes whatever the network did. Of several resets the one that promises least holds,
+in whatever order they come.
+
+An end offers to take such resets with `reset_at`. Where it does not, the frame is unknown to it and closes the
+connection, and where the peer does not, the call fails before anything is sent or changed: a plain reset in its place
+would lose what the caller relies on. An end that promises nothing sends RESET_STREAM, which every peer knows. The offer
+is remembered for early data, as the limits are.
 
 **Datagrams** lie in two bounded queues. When the outgoing one is full the oldest of the least urgent goes; when the
 incoming one is, the oldest. Both are counted, so a program that needs no report of each still sees that it sends too

@@ -1,6 +1,7 @@
-//! Frames (RFC 9000 §19, and RFC 9221's DATAGRAM frames): what a packet's opened payload is a row of. `Frames` reads
-//! them one by one and refuses what the packet's type, the receiver or the RFC's bounds do not allow; `Frame.write`
-//! writes one, under the same bounds. Data is lent from the payload, never copied.
+//! Frames (RFC 9000 §19, RFC 9221's DATAGRAM frames, and the RESET_STREAM_AT frame of
+//! draft-ietf-quic-reliable-stream-reset-11): what a packet's opened payload is a row of. `Frames` reads them one by one
+//! and refuses what the packet's type, the receiver or the RFC's bounds do not allow; `Frame.write` writes one, under the
+//! same bounds. Data is lent from the payload, never copied.
 const std = @import("std");
 const varint = @import("varint.zig");
 const Cursor = @import("Cursor.zig");
@@ -46,6 +47,7 @@ pub const Type = enum(u62) {
     /// A CONNECTION_CLOSE with an application's code.
     application_close = 0x1d,
     handshake_done = 0x1e,
+    reset_stream_at = 0x24,
     datagram = 0x30,
     datagram_len = 0x31,
     _,
@@ -57,7 +59,7 @@ pub const Type = enum(u62) {
             .padding, .ping, .connection_close => true,
             .ack, .ack_ecn, .crypto => in != .zero_rtt,
             .new_token, .retire_connection_id, .path_response, .handshake_done => in == .one_rtt,
-            .reset_stream, .stop_sending => in.space() == .application,
+            .reset_stream, .reset_stream_at, .stop_sending => in.space() == .application,
             .stream, .stream_fin, .stream_len, .stream_len_fin => in.space() == .application,
             .stream_off, .stream_off_fin, .stream_off_len, .stream_off_len_fin => in.space() == .application,
             .max_data, .max_stream_data, .max_streams_bidi, .max_streams_uni => in.space() == .application,
@@ -99,6 +101,9 @@ pub const Type = enum(u62) {
 pub const Extent = enum { counted, rest };
 
 pub const ResetStream = struct { stream: stream.StreamId, code: u62, final_size: u62 };
+/// A reset whose stream is still delivered up to `reliable_size`, which is no more than `final_size`. With 0 it says what
+/// a RESET_STREAM frame does.
+pub const ResetStreamAt = struct { stream: stream.StreamId, code: u62, final_size: u62, reliable_size: u62 };
 pub const StopSending = struct { stream: stream.StreamId, code: u62 };
 pub const StreamData = struct { stream: stream.StreamId, maximum: u62 };
 pub const StreamLimit = struct { direction: stream.Direction, maximum: stream.StreamCount };
@@ -187,6 +192,7 @@ pub const Frame = union(enum) {
     /// As it was received. `ack.Report` writes one from a list of ranges.
     ack: ack.Ack,
     reset_stream: ResetStream,
+    reset_stream_at: ResetStreamAt,
     stop_sending: StopSending,
     crypto: Crypto,
     /// A token for a later connection's first packet. Not empty.
@@ -214,6 +220,7 @@ pub const Frame = union(enum) {
             .ping => .ping,
             .ack => |received| if (received.ecn == null) .ack else .ack_ecn,
             .reset_stream => .reset_stream,
+            .reset_stream_at => .reset_stream_at,
             .stop_sending => .stop_sending,
             .crypto => .crypto,
             .new_token => .new_token,
@@ -239,6 +246,7 @@ pub const Frame = union(enum) {
         switch (frame.*) {
             .crypto => |data| try endsInRange(data.offset, data.data),
             .stream => |data| try endsInRange(data.offset, data.data),
+            .reset_stream_at => |reset| if (reset.reliable_size > reset.final_size) return error.ReliableSizeTooLarge,
             .new_token => |token| if (token.len == 0) return error.EmptyToken,
             .new_connection_id => |new| {
                 if (new.connection_id.len() == 0) return error.ConnectionIdLength;
@@ -289,7 +297,7 @@ pub const Frame = union(enum) {
             },
             .datagram => |message| try writeExtent(w, message.extent, message.data),
             .reset_stream, .stop_sending, .max_data, .max_stream_data, .max_streams, .data_blocked => try frame.writeNumbers(w),
-            .stream_data_blocked, .streams_blocked, .retire_connection_id => try frame.writeNumbers(w),
+            .reset_stream_at, .stream_data_blocked, .streams_blocked, .retire_connection_id => try frame.writeNumbers(w),
         }
     }
 
@@ -317,7 +325,7 @@ pub const Frame = union(enum) {
             },
             .datagram => |message| 1 + extentLen(message.extent, message.data),
             .reset_stream, .stop_sending, .max_data, .max_stream_data, .max_streams, .data_blocked => frame.numbersLen(),
-            .stream_data_blocked, .streams_blocked, .retire_connection_id => frame.numbersLen(),
+            .reset_stream_at, .stream_data_blocked, .streams_blocked, .retire_connection_id => frame.numbersLen(),
         };
     }
 
@@ -331,22 +339,25 @@ pub const Frame = union(enum) {
     /// The fields of a frame that has nothing but numbers, in their order.
     fn numbers(frame: *const Frame) Numbers {
         return switch (frame.*) {
-            .reset_stream => |reset| .{ .values = .{ reset.stream.int(), reset.code, reset.final_size }, .len = 3 },
-            .stop_sending => |stop| .{ .values = .{ stop.stream.int(), stop.code, 0 }, .len = 2 },
-            .max_stream_data, .stream_data_blocked => |limit| .{ .values = .{ limit.stream.int(), limit.maximum, 0 }, .len = 2 },
-            .max_data, .data_blocked, .retire_connection_id => |value| .{ .values = .{ value, 0, 0 }, .len = 1 },
-            .max_streams, .streams_blocked => |limit| .{ .values = .{ limit.maximum.widen(u62), 0, 0 }, .len = 1 },
+            .reset_stream => |reset| .{ .values = .{ reset.stream.int(), reset.code, reset.final_size, 0 }, .len = 3 },
+            .reset_stream_at => |reset| .{ .values = .{ reset.stream.int(), reset.code, reset.final_size, reset.reliable_size }, .len = 4 },
+            .stop_sending => |stop| .{ .values = .{ stop.stream.int(), stop.code, 0, 0 }, .len = 2 },
+            .max_stream_data, .stream_data_blocked => |limit| .{ .values = .{ limit.stream.int(), limit.maximum, 0, 0 }, .len = 2 },
+            .max_data, .data_blocked, .retire_connection_id => |value| .{ .values = .{ value, 0, 0, 0 }, .len = 1 },
+            .max_streams, .streams_blocked => |limit| .{ .values = .{ limit.maximum.widen(u62), 0, 0, 0 }, .len = 1 },
             else => .{ .values = @splat(0), .len = 0 },
         };
     }
 
-    const Numbers = struct { values: [3]u62, len: usize };
+    const Numbers = struct { values: [4]u62, len: usize };
 };
 
 /// The bounds a frame's own fields break, whoever sends it.
 pub const Unencodable = error{
     /// A stream's or the handshake's data reaches past 2^62-1.
     OffsetTooLarge,
+    /// A RESET_STREAM_AT frame that promises more of the stream than there is.
+    ReliableSizeTooLarge,
     /// A NEW_TOKEN frame without a token.
     EmptyToken,
     /// A NEW_CONNECTION_ID frame whose id has no bytes, or more than 20.
@@ -359,7 +370,7 @@ pub const Unencodable = error{
 pub const Error = Unencodable || ack.Error || error{
     /// A packet without a frame.
     NoFrames,
-    /// A type this package does not know, which nobody sends unasked.
+    /// A type this package does not know, or one this end did not say it takes: nobody sends either unasked.
     UnknownFrame,
     /// A type in more bytes than it needs.
     LongFrameType,
@@ -385,6 +396,8 @@ pub fn codeOf(err: Error) Code {
         // §19.3.1, §19.6 and §19.8, §19.7, §19.11 and §19.14, §19.15.
         error.NegativePacketNumber, error.OffsetTooLarge, error.EmptyToken => .frame_encoding_error,
         error.TooManyStreams, error.ConnectionIdLength, error.RetiredBeforeIssued => .frame_encoding_error,
+        // draft-ietf-quic-reliable-stream-reset-11 §4.
+        error.ReliableSizeTooLarge => .frame_encoding_error,
     };
 }
 
@@ -396,6 +409,8 @@ pub const Rules = struct {
     receiver: stream.Role,
     /// The `max_datagram_frame_size` this endpoint sent: 0 where it takes no DATAGRAM frames.
     max_datagram_frame_size: u62 = 0,
+    /// Whether this endpoint sent the `reset_stream_at` parameter. Without it the frame is one it does not know.
+    takes_reset_stream_at: bool = false,
 };
 
 /// The frames of one packet's payload, first to last.
@@ -424,6 +439,7 @@ pub const Frames = struct {
         if (from.rest.len - frames.cursor.rest.len != varint.encodedLen(@backingInt(kind))) return error.LongFrameType;
         const known = std.enums.tagName(Type, kind) != null;
         if (!known) return error.UnknownFrame;
+        if (kind == .reset_stream_at and !frames.rules.takes_reset_stream_at) return error.UnknownFrame;
         if (!kind.isAllowedIn(frames.rules.in)) return error.FrameNotAllowed;
         if (kind.isServerOnly() and frames.rules.receiver == .server) return error.ServerOnlyFrame;
         const frame = try read(&frames.cursor, kind);
@@ -442,6 +458,12 @@ fn read(cursor: *Cursor, kind: Type) Error!Frame {
         .ping => .ping,
         .ack, .ack_ecn => .{ .ack = try .read(cursor, kind == .ack_ecn) },
         .reset_stream => .{ .reset_stream = .{ .stream = try readStream(cursor), .code = try cursor.number(), .final_size = try cursor.number() } },
+        .reset_stream_at => .{ .reset_stream_at = .{
+            .stream = try readStream(cursor),
+            .code = try cursor.number(),
+            .final_size = try cursor.number(),
+            .reliable_size = try cursor.number(),
+        } },
         .stop_sending => .{ .stop_sending = .{ .stream = try readStream(cursor), .code = try cursor.number() } },
         .crypto => .{ .crypto = .{ .offset = try cursor.number(), .data = try cursor.prefixed() } },
         .new_token => .{ .new_token = try cursor.prefixed() },

@@ -72,6 +72,17 @@ test "a parameter nobody here knows is passed over, whatever it holds" {
     try expect.equalDeep(Parameters{ .initial_source_connection_id = .empty }, read);
 }
 
+test "reset_stream_at says what it says by being there, and is absent otherwise" {
+    const read: Parameters = try .read(hex("0f00" ++ "1d00"), .client);
+    try std.testing.expect(read.reset_stream_at);
+    var buffer: [Parameters.max_encoded_len]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try read.write(&w, .client);
+    try expect.equalSlices(u8, hex("0f00" ++ "1d00"), w.buffered());
+    const silent: Parameters = try .read(hex("0f00"), .client);
+    try std.testing.expect(!silent.reset_stream_at);
+}
+
 test "the bounds are where the RFC puts them" {
     const allowed = [_][]const u8{
         hex("0f00" ++ "030244b0"), // 1200
@@ -100,6 +111,7 @@ test "each refusal is one of its own, and all close the connection with one code
         .{ error.WrongLength, .client, hex("0f00" ++ "040140") },
         .{ error.WrongLength, .client, hex("0f00" ++ "04020101") },
         .{ error.WrongLength, .client, hex("0f00" ++ "0c0101") },
+        .{ error.WrongLength, .client, hex("0f00" ++ "1d0100") },
         .{ error.WrongLength, .server, hex(server_ids ++ "0211" ++ token ++ "00") },
         .{ error.Truncated, .server, hex(server_ids ++ "020f" ++ "000102030405060708090a0b0c0d0e") },
         .{ error.Truncated, .client, hex("0f05" ++ "01") },
@@ -108,6 +120,7 @@ test "each refusal is one of its own, and all close the connection with one code
         .{ error.DuplicateParameter, .client, hex("0f00" ++ "040101" ++ "040101") },
         .{ error.DuplicateParameter, .client, hex("0f00" ++ "0c00" ++ "0c00") },
         .{ error.DuplicateParameter, .client, hex("0f00" ++ "200101" ++ "200101") },
+        .{ error.DuplicateParameter, .client, hex("0f00" ++ "1d00" ++ "1d00") },
         .{ error.MissingConnectionId, .client, "" },
         .{ error.MissingConnectionId, .server, hex("0f00") },
         .{ error.MissingConnectionId, .server, hex("0000") },
@@ -200,6 +213,7 @@ test "the longest parameters there are fit the length named for them" {
         .active_connection_id_limit = .literal(full),
         .max_datagram_frame_size = full,
         .version_information = .{ .chosen = .v2, .available = try .init(&.{ .v1, .v2 }), .other = @fromBackingInt(@as(u32, 0x0a0a0a0a)) },
+        .reset_stream_at = true,
     };
     var buffer: [Parameters.max_encoded_len]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
@@ -245,6 +259,7 @@ fn isRemembered(_: void, case: *shakedown.Case) !void {
     // The rest is.
     try expect.equal(said.initial_max_data, kept.initial_max_data);
     try expect.equal(said.disable_active_migration, kept.disable_active_migration);
+    try expect.equal(said.reset_stream_at, kept.reset_stream_at);
     try std.testing.expect(said.max_idle_timeout.eql(kept.max_idle_timeout) and said.max_udp_payload_size.eql(kept.max_udp_payload_size));
     inline for (.{
         "initial_max_data",
@@ -262,6 +277,10 @@ fn isRemembered(_: void, case: *shakedown.Case) !void {
         @field(more, limit) = .clamp(@field(more, limit).raw() + 1);
         try expect.equal(@field(said, limit).eql(@field(more, limit)), said.holds(&more));
     }
+    // Frames once taken are still taken (draft-ietf-quic-reliable-stream-reset-11 §3).
+    var more = kept;
+    more.reset_stream_at = true;
+    try expect.equal(said.reset_stream_at, said.holds(&more));
 }
 
 fn anyId(s: *shakedown.Source, min: usize) !ConnectionId {
@@ -286,6 +305,7 @@ fn anyParameters(s: *shakedown.Source, sender: Role) !Parameters {
         .disable_active_migration = gen.boolean(s),
         .active_connection_id_limit = .clamp(gen.int(s, u62)),
         .max_datagram_frame_size = gen.int(s, u62),
+        .reset_stream_at = gen.boolean(s),
     };
     if (gen.boolean(s)) parameters.version_information = .{
         .chosen = gen.enumValue(s, Spoken).number(),

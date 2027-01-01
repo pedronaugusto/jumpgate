@@ -22,6 +22,7 @@ pub const Record = union(enum) {
     crypto: Range,
     stream: StreamBytes,
     reset_stream: wire.StreamId,
+    reset_stream_at: ResetAt,
     stop_sending: wire.StreamId,
     max_data,
     max_stream_data: wire.StreamId,
@@ -36,6 +37,8 @@ pub const Record = union(enum) {
     datagram: u64,
 
     pub const StreamBytes = struct { id: wire.StreamId, range: Range, fin: bool };
+    /// A later frame may promise less, so the size tells which one it was.
+    pub const ResetAt = struct { id: wire.StreamId, reliable_size: u62 };
 };
 
 /// The most records of one packet.

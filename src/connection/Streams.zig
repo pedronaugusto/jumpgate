@@ -42,6 +42,10 @@ pub const Limits = struct {
     /// How many bytes written are kept until they are acknowledged, all streams together. The memory for them is bounded by
     /// this as that for what comes is by `connection_window`.
     send_buffer: u32 = 8 * 1024 * 1024,
+    /// Whether the peer may reset a stream and still have its beginning delivered, with RESET_STREAM_AT frames
+    /// (draft-ietf-quic-reliable-stream-reset-11). A server that turns this off refuses the early data of clients that
+    /// remember it.
+    reset_at: bool = false,
 };
 
 /// A call names a stream that is not there: it never was, it is over and all was said about it, or it was let go.
@@ -56,6 +60,14 @@ pub const OpenError = Allocator.Error || error{
 const Ended = error{StreamEnded};
 pub const WriteError = Allocator.Error || Unknown || Way || Ended;
 pub const FinishError = Unknown || Way || Ended;
+pub const ResetAtError = FinishError || error{
+    /// The peer did not say that it takes RESET_STREAM_AT frames. Nothing was sent, and the stream is as it was.
+    ResetAtUnsupported,
+    /// More is promised than was written.
+    SizeNotWritten,
+    /// More is promised than by the reset before.
+    SizeRaised,
+};
 /// About a stream that is there, whatever became of it.
 pub const AskError = Unknown || Way;
 /// `StreamEnded`: this end gave the stream up with `stop`, so nothing of it is read any more.
@@ -67,6 +79,14 @@ pub const After = enum {
     more,
     /// Nothing: they are the last.
     end,
+};
+
+/// How much of a stream that is reset is still delivered.
+pub const Reliable = union(enum) {
+    /// All that was written so far. After a reset that is what the one before promised.
+    written,
+    /// So many bytes from the stream's first on, no more than were written.
+    bytes: u62,
 };
 
 /// What there is to read of a stream.
@@ -175,6 +195,8 @@ outflow: Outflow = .{},
 peer_window_remote: u62 = 0,
 peer_window_local: u62 = 0,
 peer_window_one_way: u62 = 0,
+/// Whether the peer takes RESET_STREAM_AT frames.
+peer_takes_reset_at: bool = false,
 scheduled: [std.enums.values(Urgency).len]Scheduled = @splat(.{}),
 controlled: Controlled = .{},
 marked: Marked = .{},
@@ -182,7 +204,8 @@ awaited: Awaited = .{},
 /// Those `nextReadable` gives, and whether a call of the application's own put one there since `wasListed` was asked.
 listed: Listed = .{},
 is_newly_listed: bool = false,
-/// Streams that were finished and whose end is not acknowledged.
+/// Streams that were finished, or reset with a part that is delivered, and of which the peer does not have all that was
+/// promised.
 unfinished: usize = 0,
 
 const Streams = @This();
@@ -214,6 +237,7 @@ pub fn describe(streams: *const Streams, parameters: *wire.Parameters) void {
     parameters.initial_max_stream_data_uni = streams.limits.window;
     parameters.initial_max_streams_bidi = .clamp(streams.limits.bidirectional);
     parameters.initial_max_streams_uni = .clamp(streams.limits.unidirectional);
+    parameters.reset_stream_at = streams.limits.reset_at;
 }
 
 /// Takes what this end may do from the peer's parameters. Its names are the peer's: a stream local to it is remote here. Of
@@ -222,6 +246,7 @@ pub fn allow(streams: *Streams, parameters: *const wire.Parameters) void {
     streams.peer_window_remote = parameters.initial_max_stream_data_bidi_local;
     streams.peer_window_local = parameters.initial_max_stream_data_bidi_remote;
     streams.peer_window_one_way = parameters.initial_max_stream_data_uni;
+    streams.peer_takes_reset_at = parameters.reset_stream_at;
     streams.onMaxData(parameters.initial_max_data);
     var all = streams.by_id.valueIterator();
     while (all.next()) |stream| if (stream.*.sending) |*sending| streams.widen(stream.*, sending, streams.peerWindow(stream.*.id));
@@ -443,28 +468,63 @@ fn endAfter(streams: *Streams, stream: *Stream, sending: *Stream.Sending) void {
 }
 
 /// Gives up sending: what has not come does not have to any more. After `finish` it still can, as long as the peer does
-/// not have everything.
+/// not have everything. After `resetAt` it takes the promise back, and the code stays the one that was given first.
 pub fn reset(streams: *Streams, gpa: Allocator, id: StreamId, code: u62) FinishError!void {
     const stream, const sending = try streams.findSending(id);
-    if (sending.reset != null or sending.isDone()) return error.StreamEnded;
-    streams.giveUp(gpa, stream, sending, code);
+    if (sending.isReset() or sending.isDone()) return error.StreamEnded;
+    streams.giveUp(gpa, stream, code, 0);
 }
 
-fn giveUp(streams: *Streams, gpa: Allocator, stream: *Stream, sending: *Stream.Sending, code: u62) void {
-    const size = sending.buffer.sent;
-    sending.reset = .{ .code = code, .final_size = size };
-    // Nothing but the reset may be said of it from here on (§3.3).
+/// Gives up sending, but for the beginning of the stream: that is sent until the peer has it, and its reader gets it before
+/// the code. Called again it can promise less, never more; the code stays the one that was given first. To promise nothing
+/// is what `reset` does.
+pub fn resetAt(streams: *Streams, gpa: Allocator, id: StreamId, code: u62, reliable: Reliable) ResetAtError!void {
+    const stream, const sending = try streams.findSending(id);
+    if (sending.isReset() or sending.isDone()) return error.StreamEnded;
+    if (!streams.peer_takes_reset_at) return error.ResetAtUnsupported;
+    // After a reset the buffer may end past what was promised: where more was acknowledged.
+    const most = if (sending.reset) |before| before.reliable_size else sending.buffer.end;
+    const size = switch (reliable) {
+        .written => most,
+        .bytes => |count| count,
+    };
+    if (sending.reset != null) {
+        if (size > most) return error.SizeRaised;
+        if (size == most) return;
+    } else if (size > most) return error.SizeNotWritten;
+    streams.giveUp(gpa, stream, code, size);
+}
+
+/// Resets a stream, or takes back some of what the reset before promised: then the code and the final size stay as they are
+/// (draft-ietf-quic-reliable-stream-reset-11 §5.2). The reliable size is no more than was written or promised.
+fn giveUp(streams: *Streams, gpa: Allocator, stream: *Stream, code: u62, reliable_size: u62) void {
+    const sending = &stream.sending.?;
+    const buffer = &sending.buffer;
+    const outflow = &streams.outflow;
+    if (sending.isUnfinished()) streams.unfinished -= 1;
+    if (sending.reset) |*before| {
+        before.reliable_size = reliable_size;
+        before.delivery = .due;
+    } else {
+        // All that was written has credit, so the final size is within the peer's limits.
+        const size = @max(buffer.sent, reliable_size);
+        sending.reset = .{ .code = code, .final_size = size, .reliable_size = reliable_size };
+        // What never goes gives its credit back.
+        outflow.written -= buffer.end - size;
+    }
+    // Nothing but the reset and what it promises may be said of it from here on (§3.3).
     sending.blocked_at = null;
     sending.is_wanting = false;
-    if (sending.fin != null) streams.unfinished -= 1;
-    // What never went gives its credit back.
-    streams.outflow.written -= sending.buffer.unsent();
-    streams.outflow.unsent -= sending.buffer.unsent();
-    streams.outflow.buffered -= sending.buffer.held();
-    streams.outflow.memory -= sending.buffer.memoryLen();
-    sending.buffer.release(gpa);
-    sending.buffer = .{ .base = size, .sent = size, .end = size };
-    streams.scheduled[@backingInt(stream.urgency)].remove(stream);
+    outflow.unsent -= buffer.unsent();
+    outflow.buffered -= buffer.held();
+    outflow.memory -= buffer.memoryLen();
+    buffer.cut(gpa, reliable_size);
+    outflow.unsent += buffer.unsent();
+    outflow.buffered += buffer.held();
+    outflow.memory += buffer.memoryLen();
+    if (sending.isUnfinished()) streams.unfinished += 1;
+    if (!sending.isWaiting()) streams.scheduled[@backingInt(stream.urgency)].remove(stream);
+    streams.schedule(stream);
     streams.awaited.remove(stream);
     streams.controlled.append(stream);
     streams.wake();
@@ -520,7 +580,9 @@ pub fn which(streams: *const Streams, id: StreamId) Which {
     if (id.index() >= if (is_ours) local.opened else remote.opened) return .to_come;
     const stream = streams.by_id.get(id) orelse return .over;
     const sending = if (stream.sending) |*sending| sending else aegis.assert.never("a stream both ways sends");
-    return if (sending.reset != null or sending.isDone()) .over else .there;
+    // After a reset nothing is left but what it promised.
+    const is_over = if (sending.reset != null) sending.buffer.isDelivered() else sending.isDone();
+    return if (is_over) .over else .there;
 }
 
 /// `prioritize` for a stream both ways of the peer's, let go or not. It says which it is, and does nothing where it is not
@@ -539,11 +601,11 @@ pub fn hold(streams: *Streams, id: StreamId) Unknown!void {
 }
 
 /// The application is done with a stream, and hears nothing more of it. What it did not end is given up with this code, both
-/// ways; what it finished still goes.
+/// ways; what it finished still goes, and so does what a reset promised.
 pub fn letGo(streams: *Streams, gpa: Allocator, id: StreamId, code: u62) Unknown!void {
     const stream = try streams.find(id);
     if (stream.sending) |*sending| {
-        if (sending.fin == null and sending.reset == null) streams.giveUp(gpa, stream, sending, code);
+        if (sending.fin == null and sending.reset == null) streams.giveUp(gpa, stream, code, 0);
     }
     if (stream.receiving != null) streams.stop(gpa, id, code) catch |err| switch (err) {
         error.UnknownStream, error.WrongDirection => aegis.assert.never("the stream was found, and receives"),
@@ -586,7 +648,7 @@ pub const Fate = struct {
         delivered,
         /// The peer did not want it, and gave this code.
         stopped: u62,
-        /// It was reset here, so the peer may never have everything.
+        /// It was reset here, so the peer may never have everything. What `resetAt` promised may still be on its way.
         given_up,
     };
 
@@ -598,7 +660,7 @@ pub const Fate = struct {
         /// Everything came, with the end. Until that was read the peer can still give it up, and what was not read is gone
         /// then.
         whole,
-        /// The peer gave it up, with this code.
+        /// The peer gave it up, with this code, and what it still delivers was read.
         reset: u62,
         /// It was stopped here, whatever the peer made of that.
         given_up,
@@ -626,11 +688,12 @@ fn fateOfSending(sending: *const Stream.Sending) Fate.Sending {
 /// A peer that is asked to stop answers with a reset, which says nothing of its own.
 fn fateOfReceiving(receiving: *const Stream.Receiving) Fate.Receiving {
     if (receiving.stop != null) return .given_up;
-    if (receiving.reset) |code| return .{ .reset = code };
+    if (receiving.reset) |known| return if (receiving.isReset()) .{ .reset = known.code } else .open;
     return if (receiving.isWhole()) .whole else .open;
 }
 
-/// How many bytes written the peer has not acknowledged, from the first it lacks: 0 once it has all, and after a reset.
+/// How many bytes written the peer has not acknowledged, from the first it lacks: 0 once it has all. After a reset only
+/// those count that it promised.
 pub fn held(streams: *const Streams, id: StreamId) (Unknown || Way)!u64 {
     _, const sending = try streams.findSending(id);
     return sending.buffer.held();
@@ -673,21 +736,22 @@ fn relist(streams: *Streams, stream: *Stream) void {
     streams.is_newly_listed = true;
 }
 
-/// Notes that everything that came was read: it is given again when there is more, and at once where that is the end.
+/// Notes that everything that came was read: it is given again when there is more, and at once where that is the end or a
+/// reset.
 fn noteEmpty(streams: *Streams, stream: *Stream, receiving: *const Stream.Receiving) void {
     streams.listed.remove(stream);
     if (stream.notice == .none) return;
     stream.notice = .armed;
-    if (receiving.isAtEnd() and !receiving.is_end_read) streams.relist(stream);
+    if (receiving.isReset() or (receiving.isAtEnd() and !receiving.is_end_read)) streams.relist(stream);
 }
 
 /// What there is to read next.
 pub fn peek(streams: *Streams, gpa: Allocator, id: StreamId) ReadError!Read {
     const stream, const receiving = try streams.findReceiving(id);
     if (receiving.stop != null) return error.StreamEnded;
-    if (receiving.reset) |code| {
+    if (receiving.isReset()) {
         streams.listed.remove(stream);
-        return .{ .reset = code };
+        return .{ .reset = receiving.reset.?.code };
     }
     const bytes = receiving.assembler.peek();
     if (bytes.len > 0) return .{ .data = bytes };
@@ -709,6 +773,7 @@ pub fn take(streams: *Streams, gpa: Allocator, id: StreamId, count: usize) AskEr
         receiving.assembler.fit(gpa);
         streams.inflow.memory -= before - receiving.assembler.memoryLen();
     }
+    if (receiving.isReset()) streams.reachReset(gpa, stream, receiving);
     if (receiving.assembler.ready() == 0) streams.noteEmpty(stream, receiving);
 }
 
@@ -776,9 +841,18 @@ fn throwAway(streams: *Streams, gpa: Allocator, receiving: *Stream.Receiving) vo
 
 /// Gives back everything that came of a stream nobody reads any more.
 fn releaseAll(streams: *Streams, receiving: *Stream.Receiving) void {
-    const left = receiving.credit.came - receiving.credit.released;
-    receiving.credit.released = receiving.credit.came;
+    const left = receiving.credit.came - receiving.credit.released - receiving.dropped;
+    receiving.credit.released += left;
     streams.releaseInflow(left);
+}
+
+/// Nothing is left to read before the peer's reset: the application hears of that, unless it gave the stream up itself.
+fn reachReset(streams: *Streams, gpa: Allocator, stream: *Stream, receiving: *Stream.Receiving) void {
+    streams.throwAway(gpa, receiving);
+    streams.releaseAll(receiving);
+    if (receiving.stop != null) return;
+    stream.marks.readable = false;
+    streams.tell(stream, .reset);
 }
 
 // The peer's side.
@@ -826,12 +900,13 @@ pub fn onStream(streams: *Streams, gpa: Allocator, now: Instant, frame: *const w
     return true;
 }
 
-/// Puts what came to the rest of its stream. False where it has to come again.
+/// Puts what came to the rest of its stream, but for what a reset gave up. False where it has to come again.
 fn keep(streams: *Streams, gpa: Allocator, part: *Stream.Receiving, frame: *const wire.frame.Stream) Allocator.Error!bool {
     const before = part.assembler.memoryLen();
     // It may have grown though there was no memory for the rest.
     defer streams.inflow.memory += part.assembler.memoryLen() - before;
-    return part.assembler.insert(gpa, frame.offset, frame.data);
+    const wanted = if (part.reset) |known| known.reliable_size -| frame.offset else std.math.maxInt(u62);
+    return part.assembler.insert(gpa, frame.offset, frame.data[0..@min(frame.data.len, wanted)]);
 }
 
 fn charge(streams: *Streams, growth: u62) error{WindowExceeded}!void {
@@ -843,28 +918,45 @@ fn charge(streams: *Streams, growth: u62) error{WindowExceeded}!void {
 
 /// Takes a RESET_STREAM frame. The application hears of it though it has data left to read.
 pub fn onReset(streams: *Streams, gpa: Allocator, now: Instant, frame: wire.frame.ResetStream) Fault.Error!void {
+    return streams.onResetAt(gpa, now, .{ .stream = frame.stream, .code = frame.code, .final_size = frame.final_size, .reliable_size = 0 });
+}
+
+/// Takes a RESET_STREAM_AT frame. The application hears of it once it has read what lies below the reliable size; what came
+/// past that is thrown away. Of several the one with the smallest size holds, in whatever order they come
+/// (draft-ietf-quic-reliable-stream-reset-11 §5.2).
+pub fn onResetAt(streams: *Streams, gpa: Allocator, now: Instant, frame: wire.frame.ResetStreamAt) Fault.Error!void {
     const stream = try streams.named(gpa, now, frame.stream, .receiving) orelse return;
     const receiving = &stream.receiving.?;
     try streams.charge(try receiving.extend(frame.final_size, true));
-    if (receiving.reset != null or receiving.is_end_read) return;
-    receiving.reset = frame.code;
-    streams.throwAway(gpa, receiving);
-    streams.releaseAll(receiving);
-    if (receiving.stop == null) {
-        stream.marks.readable = false;
-        streams.tell(stream, .reset);
+    if (receiving.reset) |known| {
+        // The rule is the draft's: a peer that was not told of it is not held to it.
+        if (streams.limits.reset_at and frame.code != known.code) return error.ResetCodeChanged;
+        if (frame.reliable_size >= known.reliable_size) return;
     }
-    streams.settle(gpa, stream);
+    if (receiving.is_end_read or receiving.isReset()) return;
+    receiving.reset = .{ .code = frame.code, .reliable_size = frame.reliable_size };
+    if (receiving.isGivenUp()) {
+        streams.reachReset(gpa, stream, receiving);
+        return streams.settle(gpa, stream);
+    }
+    const before = receiving.assembler.memoryLen();
+    receiving.assembler.cut(gpa, frame.reliable_size);
+    streams.inflow.memory -= before - receiving.assembler.memoryLen();
+    // Nobody will read the rest, so its credit goes back at once.
+    const dropped = frame.final_size - frame.reliable_size;
+    streams.releaseInflow(dropped - receiving.dropped);
+    receiving.dropped = dropped;
 }
 
-/// Takes a STOP_SENDING frame: the stream is reset with the code it brings (§3.5).
+/// Takes a STOP_SENDING frame: the stream is reset with the code it brings (§3.5). Nobody reads what a reset before promised,
+/// so that is given up as well, with the code of that reset.
 pub fn onStop(streams: *Streams, gpa: Allocator, now: Instant, frame: wire.frame.StopSending) Fault.Error!void {
     const stream = try streams.named(gpa, now, frame.stream, .sending) orelse return;
     const sending = &stream.sending.?;
-    if (sending.stopped != null or sending.reset != null or sending.isDone()) return;
+    if (sending.stopped != null or sending.isReset() or sending.isDone()) return;
     sending.stopped = frame.code;
     streams.tell(stream, .stopped);
-    streams.giveUp(gpa, stream, sending, frame.code);
+    streams.giveUp(gpa, stream, frame.code, 0);
 }
 
 pub fn onMaxStreamData(streams: *Streams, gpa: Allocator, now: Instant, frame: wire.frame.StreamData) Fault.Error!void {
@@ -1021,8 +1113,7 @@ fn writeControlOf(streams: *Streams, stream: *Stream, builder: *Builder, now: In
     const id = stream.id;
     if (stream.sending) |*sending| {
         if (sending.reset) |*given_up| if (given_up.delivery == .due) {
-            const frame: wire.Frame = .{ .reset_stream = .{ .stream = id, .code = given_up.code, .final_size = given_up.final_size } };
-            if (!builder.add(frame, .{ .reset_stream = id })) return false;
+            if (!addReset(builder, id, given_up)) return false;
             given_up.delivery = .sent;
         };
         if (sending.blocked_at) |at| {
@@ -1045,13 +1136,21 @@ fn writeControlOf(streams: *Streams, stream: *Stream, builder: *Builder, now: In
     return true;
 }
 
+/// Writes the frame of a reset: a plain one where nothing is promised, which every peer knows.
+fn addReset(builder: *Builder, id: StreamId, how: *const Stream.Sending.Reset) bool {
+    if (how.reliable_size == 0) {
+        return builder.add(.{ .reset_stream = .{ .stream = id, .code = how.code, .final_size = how.final_size } }, .{ .reset_stream = id });
+    }
+    const frame: wire.frame.ResetStreamAt = .{ .stream = id, .code = how.code, .final_size = how.final_size, .reliable_size = how.reliable_size };
+    return builder.add(.{ .reset_stream_at = frame }, .{ .reset_stream_at = .{ .id = id, .reliable_size = how.reliable_size } });
+}
+
 // What became of what was sent.
 
 /// The peer has the bytes of a STREAM frame.
 pub fn dataAcknowledged(streams: *Streams, gpa: Allocator, bytes: Sent.Record.StreamBytes) Allocator.Error!void {
     const stream = streams.by_id.get(bytes.id) orelse return;
     const sending = &stream.sending.?;
-    if (sending.reset != null) return;
     // An acknowledged packet may repeat what an earlier one brought.
     if (sending.isDone()) return;
     const before = sending.buffer.held();
@@ -1066,7 +1165,7 @@ pub fn dataAcknowledged(streams: *Streams, gpa: Allocator, bytes: Sent.Record.St
     if (sending.isDone()) {
         streams.unfinished -= 1;
         streams.scheduled[@backingInt(stream.urgency)].remove(stream);
-        streams.tell(stream, .finished);
+        if (sending.reset == null) streams.tell(stream, .finished);
         streams.settle(gpa, stream);
     } else if (sending.isWaiting()) {
         // An ACK the buffer could not keep has data go again.
@@ -1079,7 +1178,6 @@ pub fn dataAcknowledged(streams: *Streams, gpa: Allocator, bytes: Sent.Record.St
 pub fn dataLost(streams: *Streams, gpa: Allocator, bytes: Sent.Record.StreamBytes) Allocator.Error!void {
     const stream = streams.by_id.get(bytes.id) orelse return;
     const sending = &stream.sending.?;
-    if (sending.reset != null) return;
     try sending.buffer.lose(gpa, bytes.range);
     if (bytes.fin and sending.fin == .sent) sending.fin = .due;
     streams.schedule(stream);
@@ -1091,7 +1189,7 @@ pub fn dataLost(streams: *Streams, gpa: Allocator, bytes: Sent.Record.StreamByte
 pub fn dataOverdue(streams: *Streams, gpa: Allocator, bytes: Sent.Record.StreamBytes) Allocator.Error!bool {
     const stream = streams.by_id.get(bytes.id) orelse return true;
     const sending = &stream.sending.?;
-    if (sending.reset == null and sending.buffer.unsent() > 0) {
+    if (sending.buffer.unsent() > 0) {
         // The stream has its turns already, and keeps them for this.
         sending.buffer.postpone(bytes.range);
         return false;
@@ -1100,16 +1198,23 @@ pub fn dataOverdue(streams: *Streams, gpa: Allocator, bytes: Sent.Record.StreamB
     return true;
 }
 
-pub fn resetAcknowledged(streams: *Streams, gpa: Allocator, id: StreamId) void {
+/// The peer has the reset with this reliable size, 0 for a plain one. Only the smallest that was sent ends the stream.
+pub fn resetAcknowledged(streams: *Streams, gpa: Allocator, id: StreamId, reliable_size: u62) void {
     const stream = streams.by_id.get(id) orelse return;
-    stream.sending.?.reset.?.delivery = .acknowledged;
+    const sending = &stream.sending.?;
+    const given_up = &sending.reset.?;
+    if (given_up.delivery == .acknowledged or given_up.reliable_size != reliable_size) return;
+    const was_unfinished = sending.isUnfinished();
+    given_up.delivery = .acknowledged;
+    if (was_unfinished and !sending.isUnfinished()) streams.unfinished -= 1;
     streams.settle(gpa, stream);
 }
 
-pub fn resetLost(streams: *Streams, id: StreamId) void {
+/// The reset with this reliable size was lost. One that promised more than holds now is not sent again.
+pub fn resetLost(streams: *Streams, id: StreamId, reliable_size: u62) void {
     const stream = streams.by_id.get(id) orelse return;
     const given_up = &stream.sending.?.reset.?;
-    if (given_up.delivery == .acknowledged) return;
+    if (given_up.delivery == .acknowledged or given_up.reliable_size != reliable_size) return;
     given_up.delivery = .due;
     streams.controlled.append(stream);
 }
@@ -1175,7 +1280,7 @@ fn nextMark(stream: *Stream) ?Event {
     const marks = &stream.marks;
     if (marks.reset) {
         marks.reset = false;
-        return .{ .reset = .{ .stream = stream.id, .code = stream.receiving.?.reset.? } };
+        return .{ .reset = .{ .stream = stream.id, .code = stream.receiving.?.reset.?.code } };
     }
     if (marks.stopped) {
         marks.stopped = false;

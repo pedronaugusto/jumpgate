@@ -29,6 +29,7 @@ test {
     _ = @import("connection/move_test.zig");
     _ = @import("connection/path_test.zig");
     _ = @import("connection/prefer_test.zig");
+    _ = @import("connection/reset_at_test.zig");
     _ = @import("connection/resume_test.zig");
     _ = @import("connection/token_test.zig");
     _ = @import("connection/version_test.zig");

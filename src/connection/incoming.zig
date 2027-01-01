@@ -204,7 +204,12 @@ const Had = struct { eliciting: bool = false, only_probes: bool = true, is_whole
 /// Reads a packet's frames, `payload`.
 fn readFrames(state: *State, sealed: *const Sealed, payload: []const u8, arrival: *const Arrival) Fault.Error!Had {
     const in = sealed.type;
-    var frames: wire.Frames = .init(payload, .{ .in = in, .receiver = state.role, .max_datagram_frame_size = state.max_datagram_frame_size });
+    var frames: wire.Frames = .init(payload, .{
+        .in = in,
+        .receiver = state.role,
+        .max_datagram_frame_size = state.max_datagram_frame_size,
+        .takes_reset_stream_at = state.streams.limits.reset_at,
+    });
     errdefer state.fault_frame = frames.type;
     var had: Had = .{};
     while (try frames.next()) |frame| {
@@ -249,6 +254,7 @@ fn readApplicationFrame(state: *State, frame: *const wire.Frame, at: Instant) Fa
     const streams = &state.streams;
     switch (frame.*) {
         .reset_stream => |reset| try streams.onReset(gpa, state.now, reset),
+        .reset_stream_at => |reset| try streams.onResetAt(gpa, state.now, reset),
         .stop_sending => |stop| try streams.onStop(gpa, state.now, stop),
         .max_data => |maximum| streams.onMaxData(maximum),
         .max_stream_data => |limit| try streams.onMaxStreamData(gpa, state.now, limit),

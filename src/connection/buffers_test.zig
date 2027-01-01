@@ -212,6 +212,58 @@ fn carried(_: void, case: *shakedown.Case) !void {
     try std.testing.expect(out.isDelivered());
 }
 
+test "a row that is cut sends what lies before the cut, and asks nothing of what went from past it" {
+    var buffer: SendBuffer = .{};
+    defer buffer.deinit(gpa);
+    try buffer.write(gpa, "0123456789");
+    buffer.take(gpa, .{ .start = 0, .end = 4 });
+    buffer.take(gpa, .{ .start = 4, .end = 8 });
+    try buffer.acknowledge(gpa, .{ .start = 6, .end = 8 });
+    try buffer.lose(gpa, .{ .start = 0, .end = 4 });
+    buffer.cut(gpa, 5);
+    try expect.equal(@as(u62, 5), buffer.held());
+    try expect.equal(@as(u62, 0), buffer.unsent());
+    try expect.equal(Range{ .start = 0, .end = 4 }, buffer.pending().?);
+    buffer.take(gpa, .{ .start = 0, .end = 4 });
+    try expect.equal(@as(?Range, null), buffer.pending());
+    buffer.postpone(.{ .start = 5, .end = 8 });
+    try expect.equal(@as(?Range, null), buffer.pending());
+    try buffer.lose(gpa, .{ .start = 4, .end = 8 });
+    try expect.equal(Range{ .start = 4, .end = 5 }, buffer.pending().?);
+    try expect.equalSlices(u8, "4", buffer.peek(buffer.pending().?, 100));
+    buffer.take(gpa, .{ .start = 4, .end = 5 });
+    try buffer.acknowledge(gpa, .{ .start = 0, .end = 8 });
+    try std.testing.expect(buffer.isDelivered());
+}
+
+test "a row is cut among what never went, and no shorter than what was acknowledged" {
+    var buffer: SendBuffer = .{};
+    defer buffer.deinit(gpa);
+    try buffer.write(gpa, "0123456789");
+    buffer.take(gpa, .{ .start = 0, .end = 2 });
+    buffer.cut(gpa, 6);
+    try expect.equal(Range{ .start = 2, .end = 6 }, buffer.pending().?);
+    try buffer.acknowledge(gpa, .{ .start = 0, .end = 2 });
+    buffer.cut(gpa, 1);
+    try std.testing.expect(buffer.isDelivered());
+    try expect.equal(@as(u62, 0), buffer.held());
+    try expect.equal(@as(?Range, null), buffer.pending());
+}
+
+test "what came past a cut is gone, and what lies before it is read" {
+    var assembler: Assembler = .{};
+    defer assembler.deinit(gpa);
+    try std.testing.expect(try assembler.insert(gpa, 2, "cdefgh"));
+    try std.testing.expect(try assembler.insert(gpa, 10, "kl"));
+    assembler.cut(gpa, 4);
+    try std.testing.expect(assembler.isWaiting());
+    try expect.equal(@as(u62, 0), assembler.ready());
+    try std.testing.expect(try assembler.insert(gpa, 0, "ab"));
+    try expect.equalSlices(u8, "abcd", assembler.peek());
+    assembler.cut(gpa, 0);
+    try std.testing.expect(!assembler.isWaiting());
+}
+
 test "the bytes that come out are the ones that went in" {
     try shakedown.check(gpa, {}, carried, .{});
 }

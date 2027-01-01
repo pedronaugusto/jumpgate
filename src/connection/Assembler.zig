@@ -67,6 +67,15 @@ pub fn fit(assembler: *Assembler, gpa: Allocator) void {
     assembler.ring.fit(gpa, assembler.reach());
 }
 
+/// What came from `size` on is gone, and its memory with it. What came before stays.
+pub fn cut(assembler: *Assembler, gpa: Allocator, size: u62) void {
+    assembler.pieces.remove(gpa, .{ .start = size, .end = std.math.maxInt(u62) }) catch |err| switch (err) {
+        error.OutOfMemory => aegis.assert.never("what reaches to the end is taken off without a new range"),
+    };
+    if (!assembler.isWaiting()) assembler.pieces.settle(gpa);
+    assembler.fit(gpa);
+}
+
 /// Whether anything came that was not read, in its order or not.
 pub fn isWaiting(assembler: *const Assembler) bool {
     return assembler.pieces.items().len > 0;

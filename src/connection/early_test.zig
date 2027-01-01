@@ -8,6 +8,7 @@ const time = @import("time.zig");
 const Connection = @import("Connection.zig");
 const Event = @import("Event.zig").Event;
 const Pair = @import("../testing/Pair.zig");
+const Streams = @import("Streams.zig");
 const StreamId = wire.StreamId;
 const ReplayGuard = cloak.tls.quic.ReplayGuard;
 
@@ -249,6 +250,70 @@ test "a server that takes early data and allows less than it had said breaks the
     while (pair.client.state.lifetime.isAlive()) try pair.step();
     try expect.equal(.going, pair.client.early());
     try pair.expectFault(.client, error.LimitsLowered, .protocol_violation);
+}
+
+test "a reset with a promise goes as early data where the server offered it before" {
+    var kept: Kept = undefined;
+    try kept.init();
+    defer kept.deinit();
+    var takes: Pair.Setup = .{};
+    takes.server.streams.reset_at = true;
+    try kept.visit(takes);
+    var pair: Pair = undefined;
+    try pair.init(kept.setup(60, takes));
+    defer pair.deinit();
+    const id = try pair.client.openEarly(.unidirectional);
+    try expect.equal(@as(usize, 6), try pair.client.write(id, "header"));
+    try pair.client.resetStreamAt(id, 7, .written);
+    while (pair.client.early() == .going) try pair.step();
+    try expect.equal(.taken, pair.client.early());
+    try pair.pass(.literal("200ms"));
+    var got: [16]u8 = undefined;
+    try expect.equal(Streams.Copied{ .data = 6 }, try pair.server.read(id, &got));
+    try expect.equalSlices(u8, "header", got[0..6]);
+    try expect.equal(Streams.Copied{ .reset = 7 }, try pair.server.read(id, &got));
+}
+
+test "a server that offers such a reset for the first time is sent none before it says so" {
+    var kept: Kept = undefined;
+    try kept.init();
+    defer kept.deinit();
+    try kept.visit(.{});
+    var setup = kept.setup(60, .{});
+    setup.server.streams.reset_at = true;
+    var pair: Pair = undefined;
+    try pair.init(setup);
+    defer pair.deinit();
+    const id = try pair.client.openEarly(.unidirectional);
+    try expect.equal(@as(usize, 6), try pair.client.write(id, "header"));
+    try expect.failure(error.ResetAtUnsupported, pair.client.resetStreamAt(id, 7, .written));
+    try pair.handshake();
+    try expect.equal(.taken, pair.client.early());
+    try pair.client.resetStreamAt(id, 7, .written);
+}
+
+test "a server that offers such a reset no more refuses early data, and breaks the protocol where it takes it" {
+    for ([_]bool{ false, true }) |is_taken| {
+        var kept: Kept = undefined;
+        try kept.init();
+        defer kept.deinit();
+        var takes: Pair.Setup = .{};
+        takes.server.streams.reset_at = true;
+        try kept.visit(takes);
+        var pair: Pair = undefined;
+        try pair.init(kept.setup(60, .{}));
+        defer pair.deinit();
+        _ = try openAndSay(&pair.client, "ask");
+        if (!is_taken) {
+            while (pair.client.early() == .going) try pair.step();
+            try expect.equal(.refused, pair.client.early());
+            continue;
+        }
+        // It believes that it offers it still.
+        pair.server.state.handshaking.offer.?.parameters.reset_stream_at = true;
+        while (pair.client.state.lifetime.isAlive()) try pair.step();
+        try pair.expectFault(.client, error.LimitsLowered, .protocol_violation);
+    }
 }
 
 test "early packets that overtake the hello are kept for it, and only where they can be of use" {

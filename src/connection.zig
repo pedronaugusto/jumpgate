@@ -41,6 +41,8 @@ pub const Read = streams.Read;
 pub const Copied = streams.Copied;
 /// How a stream stands, each way.
 pub const Fate = streams.Fate;
+/// How much of a stream that is reset is still delivered.
+pub const Reliable = streams.Reliable;
 /// How many streams the peer may open, and the windows.
 pub const StreamLimits = streams.Limits;
 

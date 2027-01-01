@@ -56,6 +56,26 @@ pub fn fit(buffer: *SendBuffer, gpa: Allocator) void {
     buffer.ring.fit(gpa, .{ .start = buffer.base, .end = buffer.end });
 }
 
+/// Gives up what lies from `size` on, which is no more than was written: the row ends there, or where what is acknowledged
+/// does if that is further. What becomes of the bytes past it that went is not asked any more.
+pub fn cut(buffer: *SendBuffer, gpa: Allocator, size: u62) void {
+    aegis.assert.invariant(size <= buffer.end, "a row is only cut shorter");
+    const end = @max(buffer.base, size);
+    const gone: Range = .{ .start = end, .end = std.math.maxInt(u62) };
+    for ([_]*Ranges{ &buffer.acknowledged, &buffer.lost }) |ranges| ranges.remove(gpa, gone) catch |err| switch (err) {
+        error.OutOfMemory => aegis.assert.never("what reaches to the end is taken off without a new range"),
+    };
+    buffer.late = .{ .start = @min(buffer.late.start, end), .end = @min(buffer.late.end, end) };
+    buffer.sent = @min(buffer.sent, end);
+    buffer.end = end;
+    if (buffer.isDelivered()) buffer.release(gpa) else buffer.fit(gpa);
+}
+
+/// What the row still has of a frame's bytes: those from `base` on, and none from where it was cut.
+fn within(buffer: *const SendBuffer, range: Range) Range {
+    return .{ .start = @max(range.start, buffer.base), .end = @min(range.end, buffer.end) };
+}
+
 /// Puts `bytes` at the end. Their last lies below 2^62. Out of memory, nothing has changed.
 pub fn write(buffer: *SendBuffer, gpa: Allocator, bytes: []const u8) Allocator.Error!void {
     try buffer.reserve(gpa, bytes.len);
@@ -118,7 +138,7 @@ pub fn take(buffer: *SendBuffer, gpa: Allocator, range: Range) void {
 /// The peer has the bytes of `range`. Past the most pieces it is taken for lost and goes again: nothing breaks, and
 /// nothing grows.
 pub fn acknowledge(buffer: *SendBuffer, gpa: Allocator, range: Range) Allocator.Error!void {
-    const left: Range = .{ .start = @max(range.start, buffer.base), .end = range.end };
+    const left = buffer.within(range);
     if (left.isEmpty()) return;
     try buffer.lost.remove(gpa, left);
     try buffer.acknowledged.insert(gpa, left);
@@ -137,7 +157,7 @@ pub fn acknowledge(buffer: *SendBuffer, gpa: Allocator, range: Range) Allocator.
 
 /// A packet with the bytes of `range` was lost, or is taken for it: what is not acknowledged goes again.
 pub fn lose(buffer: *SendBuffer, gpa: Allocator, range: Range) Allocator.Error!void {
-    const left: Range = .{ .start = @max(range.start, buffer.base), .end = range.end };
+    const left = buffer.within(range);
     if (left.isEmpty()) return;
     try buffer.lost.insert(gpa, left);
     // It goes now, and not a second time as late.
@@ -151,14 +171,16 @@ pub fn lose(buffer: *SendBuffer, gpa: Allocator, range: Range) Allocator.Error!v
 /// The bytes of `range` went and are late. They go once more, but after all that never went. What lies between them and
 /// others that are late went no later than the last of these, so it is late too.
 pub fn postpone(buffer: *SendBuffer, range: Range) void {
+    const left = buffer.within(range);
+    if (left.isEmpty()) return;
     if (buffer.pendingLate() == null) {
-        buffer.late = range;
+        buffer.late = left;
         return;
     }
-    buffer.late = .{ .start = @min(buffer.late.start, range.start), .end = @max(buffer.late.end, range.end) };
+    buffer.late = .{ .start = @min(buffer.late.start, left.start), .end = @max(buffer.late.end, left.end) };
 }
 
-/// Whether the peer has all that was written.
+/// Whether the peer has all that was written, and was not cut off.
 pub fn isDelivered(buffer: *const SendBuffer) bool {
     return buffer.base == buffer.end;
 }

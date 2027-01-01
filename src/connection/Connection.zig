@@ -53,11 +53,14 @@ const NotOpen = error{ConnectionClosed};
 pub const OpenError = Streams.OpenError || NotOpen;
 pub const WriteError = Streams.WriteError || NotOpen;
 pub const FinishError = Streams.FinishError || NotOpen;
+pub const ResetAtError = Streams.ResetAtError || NotOpen;
 pub const StreamError = error{ UnknownStream, WrongDirection } || NotOpen;
 pub const AskError = Streams.AskError;
 pub const ReadError = Streams.ReadError;
 /// What `fate` says.
 pub const Fate = Streams.Fate;
+/// How much of a stream that is reset is still delivered.
+pub const Reliable = Streams.Reliable;
 /// What `which` and `prioritizeTheirs` found.
 pub const Which = Streams.Which;
 pub const SendDatagramError = Datagrams.SendError || NotOpen || error{
@@ -505,6 +508,15 @@ pub fn resetStream(connection: *Connection, id: StreamId, code: u62) FinishError
     return connection.state.streams.reset(connection.state.gpa, id, code);
 }
 
+/// Gives up sending on a stream, but for its beginning: that is sent until the peer has it, and read there before the code.
+/// `.written` promises all that was written so far. Called again it can promise less and never more, and `resetStream` takes
+/// all of it back; the code stays the one that was given first. `ResetAtUnsupported` where the peer did not say that it
+/// takes such a reset: nothing was sent then, and the stream is as it was.
+pub fn resetStreamAt(connection: *Connection, id: StreamId, code: u62, reliable: Reliable) ResetAtError!void {
+    try connection.checkOpen();
+    return connection.state.streams.resetAt(connection.state.gpa, id, code, reliable);
+}
+
 /// Asks the peer to stop sending on a stream, and throws away what came. A read says `StreamEnded` after it.
 pub fn stopStream(connection: *Connection, id: StreamId, code: u62) StreamError!void {
     try connection.checkOpen();
@@ -619,6 +631,7 @@ pub fn fate(connection: *const Connection, id: StreamId) error{UnknownStream}!Fa
 }
 
 /// How many bytes written the peer has not acknowledged, sent or not: 0 once it has all, and of a stream that was reset.
+/// After `resetStreamAt` those count that it promised.
 pub fn held(connection: *const Connection, id: StreamId) AskError!u64 {
     return connection.state.streams.held(id);
 }
@@ -766,8 +779,9 @@ pub fn close(connection: *Connection, now: Instant, code: u62, reason: []const u
     connection.state.close(.{ .here = .{ .application = code } }, reason);
 }
 
-/// Ends the connection once the peer has everything of the streams that were finished, and the datagrams have gone;
-/// after `timeout` in any case. Nothing new can be sent meanwhile. A stream that was not finished is not waited for.
+/// Ends the connection once the peer has everything of the streams that were finished and all that `resetStreamAt`
+/// promised, and the datagrams have gone; after `timeout` in any case. Nothing new can be sent meanwhile. A stream that was
+/// not finished is not waited for.
 pub fn finish(connection: *Connection, now: Instant, code: u62, reason: []const u8, timeout: Span) void {
     connection.at(now);
     const state = &connection.state;

@@ -13,9 +13,9 @@ const gen = shakedown.gen;
 
 const last = std.math.maxInt(u62);
 /// The rules under which every frame may come.
-const open: frame.Rules = .{ .in = .one_rtt, .receiver = .client, .max_datagram_frame_size = last };
+const open: frame.Rules = .{ .in = .one_rtt, .receiver = .client, .max_datagram_frame_size = last, .takes_reset_stream_at = true };
 
-/// One frame of every type, as RFC 9000 §19 and RFC 9221 §4 lay it out.
+/// One frame of every type, as RFC 9000 §19, RFC 9221 §4 and draft-ietf-quic-reliable-stream-reset-11 §4 lay it out.
 const layouts = [_]struct { []const u8, Frame }{
     .{ hex("000000"), .{ .padding = 3 } },
     .{ hex("01"), .ping },
@@ -53,6 +53,7 @@ const layouts = [_]struct { []const u8, Frame }{
     .{ hex("1c0a06026e6f"), .{ .connection_close = .{ .cause = .{ .transport = .{ .code = .protocol_violation, .frame = .crypto } }, .reason = "no" } } },
     .{ hex("1d410000"), .{ .connection_close = .{ .cause = .{ .application = 0x100 } } } },
     .{ hex("1e"), .handshake_done },
+    .{ hex("2404410040c832"), .{ .reset_stream_at = .{ .stream = .fromInt(4), .code = 0x100, .final_size = 200, .reliable_size = 50 } } },
     .{ hex("306869"), .{ .datagram = .{ .data = "hi", .extent = .rest } } },
     .{ hex("31026869"), .{ .datagram = .{ .data = "hi" } } },
 };
@@ -114,6 +115,8 @@ test "each refusal is one of its own, and names the code of the RFC" {
         .{ error.NegativePacketNumber, .frame_encoding_error, hex("0205000006") },
         .{ error.OffsetTooLarge, .frame_encoding_error, hex("06ffffffffffffffff0161") },
         .{ error.OffsetTooLarge, .frame_encoding_error, hex("0c00ffffffffffffffff61") },
+        // A byte more than the stream has.
+        .{ error.ReliableSizeTooLarge, .frame_encoding_error, hex("2404000506") },
         .{ error.EmptyToken, .frame_encoding_error, hex("0700") },
         .{ error.TooManyStreams, .frame_encoding_error, hex("12d000000000000001") },
         .{ error.TooManyStreams, .frame_encoding_error, hex("13ffffffffffffffff") },
@@ -136,6 +139,18 @@ test "data may end at 2^62-1 and not past it" {
     try expect.equal(@as(u62, last), (try frames.next()).?.stream.offset);
 }
 
+test "a reset may promise all of the stream or nothing of it" {
+    for ([_][]const u8{ hex("2404000505"), hex("2404000500") }, [_]u62{ 5, 0 }) |bytes, reliable_size| {
+        var frames: frame.Frames = .init(bytes, open);
+        try expect.equal(reliable_size, (try frames.next()).?.reset_stream_at.reliable_size);
+    }
+}
+
+test "an end that did not say it takes RESET_STREAM_AT does not know the frame" {
+    const silent: frame.Rules = .{ .in = .one_rtt, .receiver = .client, .max_datagram_frame_size = last };
+    try expectRefusal(error.UnknownFrame, .frame_encoding_error, hex("012404000505"), silent);
+}
+
 test "which frame a packet may carry is the RFC's table" {
     const Row = struct { from: u62, to: u62, in: []const packet.Type };
     const all: []const packet.Type = &.{ .initial, .zero_rtt, .handshake, .one_rtt };
@@ -153,6 +168,7 @@ test "which frame a packet may carry is the RFC's table" {
         .{ .from = 0x1c, .to = 0x1c, .in = all },
         .{ .from = 0x1d, .to = 0x1d, .in = application },
         .{ .from = 0x1e, .to = 0x1e, .in = &.{.one_rtt} },
+        .{ .from = 0x24, .to = 0x24, .in = application },
         .{ .from = 0x30, .to = 0x31, .in = application },
     };
     for (layouts) |layout| {
@@ -162,7 +178,7 @@ test "which frame a packet may carry is the RFC's table" {
             if (row.from <= kind and kind <= row.to) break row;
         } else return error.NoRow;
         for (all) |in| {
-            const rules: frame.Rules = .{ .in = in, .receiver = .client, .max_datagram_frame_size = last };
+            const rules: frame.Rules = .{ .in = in, .receiver = .client, .max_datagram_frame_size = last, .takes_reset_stream_at = true };
             const allowed = std.mem.findScalar(packet.Type, row.in, in) != null;
             try expect.equal(allowed, value.kind().isAllowedIn(in));
             var frames: frame.Frames = .init(bytes, rules);
@@ -197,6 +213,7 @@ test "a datagram frame is held to the size this end told, its type and length co
 test "a frame nobody would take is not written" {
     const cases = [_]struct { frame.Unencodable, Frame }{
         .{ error.EmptyToken, .{ .new_token = "" } },
+        .{ error.ReliableSizeTooLarge, .{ .reset_stream_at = .{ .stream = .fromInt(0), .code = 0, .final_size = 5, .reliable_size = 6 } } },
         .{ error.OffsetTooLarge, .{ .crypto = .{ .offset = last, .data = "a" } } },
         .{ error.OffsetTooLarge, .{ .stream = .{ .stream = .fromInt(0), .offset = last, .data = "a" } } },
         .{ error.ConnectionIdLength, .{ .new_connection_id = .{ .sequence = 1, .retire_prior_to = 0, .connection_id = .empty, .reset_token = .{ .bytes = @splat(0) } } } },
@@ -250,10 +267,12 @@ fn anyFrame(case: *shakedown.Case, may_run_on: bool) !Frame {
     const data: []const u8 = try gen.string(s, case.gpa, .{ .kind = .bytes, .max_len = 100 });
     const limit: frame.StreamLimit = .{ .direction = gen.enumValue(s, stream.Direction), .maximum = .clamp(gen.int(s, u62)) };
     const offset = gen.intRange(s, u62, 0, last - 100);
+    const size = gen.int(s, u62);
     return switch (gen.enumValue(s, std.meta.Tag(Frame))) {
         .ack, .ping => .ping,
         .padding => .{ .padding = gen.intRange(s, usize, 1, 40) },
         .reset_stream => .{ .reset_stream = .{ .stream = id, .code = gen.int(s, u62), .final_size = gen.int(s, u62) } },
+        .reset_stream_at => .{ .reset_stream_at = .{ .stream = id, .code = gen.int(s, u62), .final_size = size, .reliable_size = gen.intRange(s, u62, 0, size) } },
         .stop_sending => .{ .stop_sending = .{ .stream = id, .code = gen.int(s, u62) } },
         .crypto => .{ .crypto = .{ .offset = offset, .data = data } },
         .new_token => .{ .new_token = if (data.len == 0) "token" else data },
@@ -357,7 +376,12 @@ fn anyBytes(_: void, case: *shakedown.Case) !void {
     const s = case.source;
     var buffer: [512]u8 = undefined;
     const bytes = gen.mutated(s, &buffer, &examples);
-    const rules: frame.Rules = .{ .in = gen.enumValue(s, packet.Type), .receiver = gen.enumValue(s, stream.Role), .max_datagram_frame_size = gen.int(s, u62) };
+    const rules: frame.Rules = .{
+        .in = gen.enumValue(s, packet.Type),
+        .receiver = gen.enumValue(s, stream.Role),
+        .max_datagram_frame_size = gen.int(s, u62),
+        .takes_reset_stream_at = gen.boolean(s),
+    };
     var frames: frame.Frames = .init(bytes, rules);
     var end: usize = 0;
     while (true) {

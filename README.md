@@ -4,7 +4,8 @@ QUIC for Zig, built from the bytes up: for game servers, and for any protocol th
 encrypted connection. Four layers are here:
 
 - `wire` reads and writes the packets, frames, packet numbers and transport parameters of QUIC versions 1 and 2 (RFC 8999,
-  RFC 9000 and RFC 9369), and the DATAGRAM frames of RFC 9221.
+  RFC 9000 and RFC 9369), the DATAGRAM frames of RFC 9221, and the RESET_STREAM_AT frames of
+  draft-ietf-quic-reliable-stream-reset-11.
 - `connection` is one connection, of a client or a server, without I/O: datagrams and the time go in and come out. It has
   the handshake, streams both ways with flow control, datagrams with urgency, expiry and reports, loss detection
   (RFC 9002), CUBIC with HyStart++ and pacing (RFC 9438, RFC 9406), key updates, and closing.
@@ -388,6 +389,7 @@ A connection without I/O, `jumpgate.connection.Connection`:
 | `heldInAll()` | The same of all streams together, those let go of among them |
 | `writeParts(id, parts, after)` | A header, a body and the end in one call, and in one packet where they fit |
 | `resetStream(id, code)`, `stopStream(id, code)`, `prioritize(id, urgency, shares)` | Gives up sending; asks the peer to; how soon it goes |
+| `resetStreamAt(id, code, reliable)` | Gives up sending, but for the beginning: `.written`, or so many `.bytes`, still reach the peer's reader before the code |
 | `prioritizeTheirs(id, urgency, shares)` | How soon a stream of the peer's goes, let go or not, and `Which` it is: `there`, `over`, `to_come`, `not_allowed` |
 | `which(id)` | The same of either end's, without setting anything: for a datagram that names its stream |
 | `read(id, into)` | Copies what came and gives the peer credit for it. `takeInto` or `peek` and `take`, then `release`, do the parts |
@@ -499,6 +501,9 @@ An error of `Packets` drops a packet. An error of `Frames` or `Parameters` close
   so that its data comes again.
 - **A few packets can take twice `connection_window`** of a connection's memory, a window of 1 MiB unless it is set: a
   stream's memory reaches from what is read next to the last byte that came, up to a power of two.
+- **A reset that still delivers the beginning of a stream has to be offered by the end that gets it**, with
+  `StreamLimits.reset_at`, which is off: the standard is a draft, and the numbers in it can move. Without the offer
+  `resetStreamAt` fails with `ResetAtUnsupported`, sends nothing and leaves the stream as it was.
 - **Packets stay at 1200 bytes and go without ECN unless `Options.is_full_speed` is set**: larger ones may only be tried
   where no system cuts a datagram into pieces, marks have to be asked for, and std has no option for either. With it the
   endpoint asks the system itself, which is right wherever the `Io`'s sockets are the system's own, and `abilities` says what
@@ -525,7 +530,6 @@ jumpgate is the transport: connections, streams and datagrams. What goes over th
 - No qlog. `sending()`, `census(io)` and `Handshake.failure` say how a connection fares and why none came.
 - No connection over several paths at once (multipath QUIC). A client goes over from one to another.
 - No congestion control but CUBIC.
-- No reset that still delivers the beginning of a stream (RESET_STREAM_AT).
 - No TCP to fall back on where a network lets no UDP through.
 
 ## Platforms

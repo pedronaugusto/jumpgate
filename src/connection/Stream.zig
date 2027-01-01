@@ -78,17 +78,31 @@ pub const Sending = struct {
     /// Whether a write was cut short, so that the application is to hear when there is credit.
     is_wanting: bool = false,
 
-    pub const Reset = struct { code: u62, final_size: u62, delivery: Delivery = .due };
+    /// What lies below `reliable_size` is sent until the peer has it. The buffer ends there.
+    pub const Reset = struct { code: u62, final_size: u62, reliable_size: u62, delivery: Delivery = .due };
+
+    /// Whether it was given up, and nothing of it is delivered any more.
+    pub fn isReset(sending: *const Sending) bool {
+        const reset = sending.reset orelse return false;
+        return reset.reliable_size == 0;
+    }
 
     /// Whether the peer has everything there is to say on it.
     pub fn isDone(sending: *const Sending) bool {
-        if (sending.reset) |reset| return reset.delivery == .acknowledged;
-        return sending.fin == .acknowledged and sending.buffer.isDelivered();
+        const last = if (sending.reset) |reset| reset.delivery else sending.fin orelse return false;
+        return last == .acknowledged and sending.buffer.isDelivered();
     }
 
-    /// Whether there is data or an end to send.
+    /// Whether its end was named here, by `finish` or by a reset with a reliable size, and the peer does not have all up to
+    /// it.
+    pub fn isUnfinished(sending: *const Sending) bool {
+        const is_promised = if (sending.reset) |reset| reset.reliable_size > 0 else sending.fin != null;
+        return is_promised and !sending.isDone();
+    }
+
+    /// Whether there is data or an end to send. After a reset that frame names the end.
     pub fn isWaiting(sending: *const Sending) bool {
-        return sending.reset == null and (sending.buffer.pending() != null or sending.fin == .due);
+        return sending.buffer.pending() != null or (sending.reset == null and sending.fin == .due);
     }
 
     /// The next frame, of at most `room` bytes. Null where there is none or it does not fit.
@@ -101,7 +115,7 @@ pub const Sending = struct {
         const whole = sending.buffer.peek(range, most);
         const extent: wire.frame.Extent = if (whole.len == most) .rest else .counted;
         const data = if (extent == .rest) whole else whole[0..@min(whole.len, wire.frame.Stream.mostData(id, range.start, .counted, room) orelse return null)];
-        const is_last = sending.fin != null and range.start + data.len == end;
+        const is_last = sending.reset == null and sending.fin != null and range.start + data.len == end;
         if (data.len == 0 and !is_last) return null;
         return .{ .stream = id, .offset = range.start, .data = data, .fin = is_last, .extent = extent };
     }
@@ -111,23 +125,32 @@ pub const Receiving = struct {
     assembler: Assembler = .{},
     credit: Credit,
     final_size: ?u62 = null,
-    /// The code the peer gave it up with.
-    reset: ?u62 = null,
+    /// How the peer gave it up, by the frame with the smallest reliable size.
+    reset: ?Reset = null,
+    /// The bytes at the end, from the reliable size on, whose credit went back with the reset.
+    dropped: u62 = 0,
     stop: ?Stop = null,
     is_limit_due: bool = false,
     /// Whether the application has heard of the end.
     is_end_read: bool = false,
 
+    pub const Reset = struct { code: u62, reliable_size: u62 };
     pub const Stop = struct { code: u62, delivery: Delivery = .due };
 
-    /// Whether the application wants no more of it.
+    /// Whether the peer gave it up and all it still delivers was read, so that the reset is what comes next.
+    pub fn isReset(receiving: *const Receiving) bool {
+        const reset = receiving.reset orelse return false;
+        return receiving.assembler.read >= reset.reliable_size;
+    }
+
+    /// Whether nothing more of it is read: the application wants no more, or there is no more.
     pub fn isGivenUp(receiving: *const Receiving) bool {
-        return receiving.stop != null or receiving.reset != null;
+        return receiving.stop != null or receiving.isReset();
     }
 
     pub fn isDone(receiving: *const Receiving) bool {
         const size = receiving.final_size orelse return false;
-        return receiving.credit.released == size and (receiving.is_end_read or receiving.isGivenUp());
+        return receiving.credit.released + receiving.dropped == size and (receiving.is_end_read or receiving.isGivenUp());
     }
 
     /// Whether all bytes were read and the end is next.
@@ -135,8 +158,9 @@ pub const Receiving = struct {
         return receiving.final_size == receiving.assembler.read;
     }
 
-    /// Whether everything came, read or not.
+    /// Whether everything came, read or not. What the peer gave up is never whole, however much of it comes.
     pub fn isWhole(receiving: *const Receiving) bool {
+        if (receiving.reset != null) return false;
         const size = receiving.final_size orelse return false;
         return receiving.assembler.read + receiving.assembler.ready() == size;
     }

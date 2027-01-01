@@ -25,9 +25,10 @@ pub const Event = union(enum) {
     readable: StreamId,
     /// A write was cut short before, and more would go now.
     writable: StreamId,
-    /// The peer gave up what it was sending, and said why. What was not read is gone.
+    /// The peer gave up what it was sending, and said why. What was not read is gone. Where it still delivered the
+    /// beginning, this comes once that was read.
     reset: Said,
-    /// The peer does not want what is sent, and said why. The stream was reset with the same code.
+    /// The peer does not want what is sent, and said why. The stream was reset with the same code, unless it was before.
     stopped: Said,
     /// The peer has all of a stream that was finished.
     finished: StreamId,

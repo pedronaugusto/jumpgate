@@ -18,6 +18,8 @@ pub const PeerError = wire.frame.Error || wire.Parameters.Error || wire.packet.R
     WindowExceeded,
     /// A stream whose end moved, or data past it (§4.5).
     FinalSizeChanged,
+    /// A stream reset again with another code (draft-ietf-quic-reliable-stream-reset-11 §5.2).
+    ResetCodeChanged,
     /// Bytes of the handshake too far ahead of those that are missing (§7.5).
     CryptoBufferExceeded,
     /// The connection ids in the parameters are not those of the packets (§7.3).
@@ -71,6 +73,7 @@ pub fn codeOf(err: Error, alert: ?u8) Code {
         error.TooManyStreams,
         error.DatagramTooLarge,
         error.OffsetTooLarge,
+        error.ReliableSizeTooLarge,
         error.EmptyToken,
         error.ConnectionIdLength,
         error.RetiredBeforeIssued,
@@ -91,7 +94,7 @@ pub fn codeOf(err: Error, alert: ?u8) Code {
         error.HandshakeDataMisplaced, error.HandshakeMessageForbidden, error.LimitsLowered => .protocol_violation,
         error.ConnectionIdReused, error.UnknownConnectionId => .protocol_violation,
         error.StreamLimitExceeded => .stream_limit_error,
-        error.StreamNotOpened, error.WrongDirection => .stream_state_error,
+        error.StreamNotOpened, error.WrongDirection, error.ResetCodeChanged => .stream_state_error,
         error.WindowExceeded => .flow_control_error,
         error.FinalSizeChanged => .final_size_error,
         error.CryptoBufferExceeded => .crypto_buffer_exceeded,
