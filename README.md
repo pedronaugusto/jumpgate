@@ -8,7 +8,7 @@ encrypted connection. Four layers are here:
   draft-ietf-quic-reliable-stream-reset-11.
 - `connection` is one connection, of a client or a server, without I/O: datagrams and the time go in and come out. It has
   the handshake, streams both ways with flow control, datagrams with urgency, expiry and reports, loss detection
-  (RFC 9002), CUBIC with HyStart++ and pacing (RFC 9438, RFC 9406), key updates, and closing.
+  (RFC 9002), CUBIC with HyStart++ and pacing (RFC 9438, RFC 9406) or BBR, key updates, and closing.
 - `dispatch` says which connection a datagram belongs to, without I/O. It meets a server's new clients, makes and reads
   Retry tokens, and answers versions it does not speak, clients there is no room for and packets of connections that are gone.
 - `endpoint` is all of it over a UDP socket and any `std.Io`: connections that are made and accepted, streams with a
@@ -26,6 +26,11 @@ the version it likes better within the handshake (RFC 9368), and a client whose 
 connects in the other, a round trip later. Tokens and sessions are good for their own version alone. A server that is to
 resume sessions of version 2 needs `Accept.tickets_v2`, a ring of keys besides the one in `tls`. Where the version changed in
 the handshake no session is kept for the next connection.
+
+Each end chooses what decides how fast it sends: `controller = .bbr` in an endpoint's `Tuning` or a connection's `Settings`
+is BBRv3 (draft-ietf-ccwg-bbr-07), and without it the window is CUBIC's. CUBIC fills the row before a slow line until
+packets are lost. BBR measures what the path delivers and its shortest round trip, sends at that pace and leaves the row
+short, and losses by chance cost it less speed. It is a draft, and may change with it.
 
 ## Install
 
@@ -453,6 +458,7 @@ Over a socket, `jumpgate.Endpoint`, `Connection` and `Stream`:
 | `connection.move(io, way)` | Goes over to the system's routes as they are now, an interface, or a socket of the program's, and returns once it has |
 | `endpoint.prefer(io, preferred)` | Asks the clients taken from here on to go over to another address of the server's: from the one all come to, to the machine their match is on |
 | `Connect.tuning`, `Accept.tuning` | A connection for as long as it lives: when a silent one is over, `keep_alive`, how much is kept of streams and datagrams |
+| `Tuning.controller` | What decides how fast this end sends: `.cubic`, or `.bbr` |
 | `Tuning.goes_to_preferred` | A client goes where its server asks it to. Off: for a server the program trusts |
 | `connection.heardAt(io)` | When something of the peer's came last |
 | `connection.moves(io)` | How often the peer or this end went elsewhere, and from where to where: `wait` for `moved` |
@@ -509,6 +515,10 @@ An error of `Packets` drops a packet. An error of `Frames` or `Parameters` close
   where no system cuts a datagram into pieces, marks have to be asked for, and std has no option for either. With it the
   endpoint asks the system itself, which is right wherever the `Io`'s sockets are the system's own, and `abilities` says what
   it got. A program that sets up its own socket says so to `adopt`, with `endpoint.Abilities`.
+- **With BBR a datagram can wait while the round trip is measured anew**: once in ten seconds, unless the connection was
+  silent in between. Until the measurement is over, some 200 ms and two round trips, half of what the path holds may be in
+  flight, and four full packets always. A sender that never has more than those in flight, as a game's ticks are, waits for
+  neither the window nor the pace. Beside a download the datagrams still go first. CUBIC has no such pause.
 - **A server binds an address of its own**, not the unspecified one, where its machine has several: the system chooses
   the address an answer leaves from, and clients drop what comes from another than they sent to.
 - **One system call for each datagram** is what std's threaded `Io` makes of receiving, and of sending anywhere but on
@@ -530,7 +540,7 @@ jumpgate is the transport: connections, streams and datagrams. What goes over th
 - No HTTP/3.
 - No qlog. `sending()`, `census(io)` and `Handshake.failure` say how a connection fares and why none came.
 - No connection over several paths at once (multipath QUIC). A client goes over from one to another.
-- No congestion control but CUBIC.
+- No congestion control but CUBIC and BBR, and no place to put another.
 - No TCP to fall back on where a network lets no UDP through.
 
 ## Platforms

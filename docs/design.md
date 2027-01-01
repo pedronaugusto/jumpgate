@@ -121,7 +121,7 @@ into another; what one needs of another is passed to it.
 | `time`, `list`, `Urgency` | the types of time, a list through its members, how soon something goes |
 | `Ranges`, `Ring`, `Shelf` | a set of ranges, bytes by their offset, slots whose buffers are used again |
 | `Acks` | the numbers received in one space, and when an ACK has to go |
-| `Rtt`, `HyStart`, `Cubic`, `Pacer` | the round trip, the congestion window, how fast packets leave |
+| `Rtt`, `HyStart`, `Cubic`, `Bbr`, `Pacer` | the round trip, the congestion window by either way, how fast packets leave |
 | `Missing` | the packets called lost that may have come after all, and how long one is waited for |
 | `PacketSize`, `Marks`, `Strikes` | how large a packet the path carries; whether it keeps ECN's marks; rounds of losses in a row |
 | `Sent`, `Builder` | the packets in flight of one space and what was in each; one packet while it is filled |
@@ -213,6 +213,27 @@ known as such (§7.6.2); its least round trip is measured anew.
 **Congestion** is CUBIC (RFC 9438) with HyStart++ (RFC 9406), paced with a burst of ten packets. The window grows only
 while it is what holds the sender back. NewReno stands beside the tests, as what CUBIC is compared with.
 
+**BBR** (draft-ietf-ccwg-bbr-07) takes its place where the settings say so, each end for itself. The two are the arms of a
+union inside `Recovery`, and nothing foreign can be put there. A packet that leaves keeps a snapshot beside its record: what
+had been delivered and lost by then, what was in flight, and whether the program was the limit. The ACK of it gives a rate.
+The highest of two cycles is the bandwidth and the shortest trip of ten seconds the round trip. The pace comes from the
+first and the window from both. With CUBIC no snapshot is made. All is reckoned in whole numbers, products in 128 bits.
+What the draft leaves open, or says of TCP, is this here:
+
+- A recovery begins with a loss and ends with the ACK of a packet that went after the loss was found (RFC 9002 §7.3.2).
+  What `Missing` says came after all gives back the bounds and the state of before, as the draft has it for a recovery that
+  was none. Losses of the handshake that can no longer be judged give nothing back.
+- Persistent congestion stands for the draft's retransmission timeout: four packets are left, the draft's least and not the
+  two of RFC 9002, the round trip is measured anew, and the window comes back with the first ACK of a packet sent after it.
+  A probe timeout by itself changes nothing.
+- A mark of ECN counts as more loss than the draft's two of a hundred. It ends Startup and a probe, lowers the bounds of the
+  short term, and is not taken back.
+- A packet that was larger than the path was known to carry, and one sent by another way, say nothing of the path when they
+  are lost. A new path begins with Startup and the round trip its challenge took.
+- The program is the limit where nothing waits and the window has room, and also where an address is not proven and nothing
+  more may go there.
+- When the next probe for bandwidth comes is left to chance, drawn from the numbers that come with a packet that leaves.
+
 **A packet is as large as the path is known to carry** (RFC 9000 §14.3, RFC 8899). It begins with the 1200 bytes every
 path has to carry. Once the handshake is confirmed a PING padded to the largest size of use goes out: 1472 bytes, 1452
 to an address of IPv6, or less by the settings and the peer. Where it is acknowledged that was all, one packet from each
@@ -251,6 +272,11 @@ twice what datagrams took in the last round trip, and always one more. A packet 
 full packet's, so what streams leave is enough. After a loss the window falls at once and what is in flight does not;
 seven tenths of what arrives may go meanwhile (RFC 6937), and streams leave the same part of that. An ACK that may still
 wait stays out of a packet that a datagram fills.
+
+With BBR that holds too, and up to four packets in flight of a sender that has no more to send go without asking the pacer.
+The window is never below those four, so a game's ticks do not notice when the round trip is measured anew. Who has more in
+flight is held to half of what the path holds for that time: 200 ms, the round trip then under way, and before them the time
+until few enough are in flight.
 
 **Credit is taken when bytes are written**, not when they are sent. `write` takes as many bytes as the stream's and the
 connection's windows and the buffer allow, so what is buffered can always go, and `credit` says before a write how much

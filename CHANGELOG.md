@@ -42,6 +42,9 @@ follow [Semantic Versioning](https://semver.org/).
   `ResetAtUnsupported`.
 - `wire.Parameters.reset_stream_at`, the frame `wire.Frame.reset_stream_at`, and `takes_reset_stream_at` in the rules of
   `wire.Frames`.
+- BBRv3 (draft-ietf-ccwg-bbr-07) beside CUBIC, which stays the default: `controller: connection.Controller`, `.cubic` or
+  `.bbr`, in `connection.Settings` and `endpoint.Tuning`. With `.bbr`, `sending().rate` is what the path was found to
+  deliver.
 
 ### Changed
 
