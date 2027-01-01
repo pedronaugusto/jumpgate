@@ -11,6 +11,7 @@ test {
     _ = @import("wire/frame_test.zig");
     _ = @import("wire/Parameters_test.zig");
     _ = @import("connection/Acks_test.zig");
+    _ = @import("connection/Bbr_test.zig");
     _ = @import("connection/Connection_test.zig");
     _ = @import("connection/Datagrams_test.zig");
     _ = @import("connection/Keyring_test.zig");
@@ -41,6 +42,7 @@ test {
     _ = @import("endpoint/Schedule_test.zig");
     _ = @import("endpoint/Endpoint_test.zig");
     _ = @import("endpoint/Group_test.zig");
+    _ = @import("endpoint/bbr_test.zig");
     _ = @import("endpoint/calls_test.zig");
     _ = @import("endpoint/early_test.zig");
     _ = @import("endpoint/identity_test.zig");

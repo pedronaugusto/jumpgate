@@ -734,9 +734,9 @@ fn isNews(bbr: *const Bbr, at: Instant) bool {
     return !time.isDue(at, bbr.recovery orelse return true);
 }
 
-/// A packet that went `at` was lost or marked. Returns whether that begins a recovery. What the draft saves at the first loss of a round trip is saved here at the
-/// beginning of a recovery alone: a probe that ends with a loss begins a round trip of its own, and the next packet lost with
-/// the first would forget what there is to take back.
+/// A packet that went `at` was lost or marked. Returns whether that begins a recovery. What the draft saves at the first loss
+/// of a round trip is saved here at the beginning of a recovery alone: a probe that ends with a loss begins a round trip of its
+/// own, and the next packet lost with the first would forget what there is to take back.
 fn noteLoss(bbr: *Bbr, now: Instant, at: Instant) bool {
     const is_news = bbr.isNews(at);
     if (is_news) bbr.enterRecovery(now);

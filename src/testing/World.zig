@@ -30,6 +30,8 @@ pub const Setup = struct {
     asks_retry: bool = false,
     server: options_of.Options = .{ .is_serving = true },
     client: options_of.Options = .{},
+    /// How the connections of both sides are tuned.
+    tuning: options_of.Tuning = .{},
     /// Whether the client is bound to the unspecified address, by `Endpoint.bind`, as a program's is.
     is_free: bool = false,
     /// What either socket is said to do.
@@ -180,7 +182,7 @@ pub fn finished(outcome: Sim.Outcome) !void {
 
 /// What a client of the server's needs.
 pub fn connecting(world: *World) options_of.Connect {
-    var options: options_of.Connect = .{ .early = world.setup.is_early, .tls = .{
+    var options: options_of.Connect = .{ .early = world.setup.is_early, .tuning = world.setup.tuning, .tls = .{
         .identity = .none,
         .verify = .{ .raw_key = .{ .pins = &world.pins } },
         .alpn = &protocols,
@@ -194,6 +196,7 @@ pub fn accepting(world: *World) options_of.Accept {
     return .{
         .tls = .{ .credentials = &world.credentials, .alpn = &protocols, .tickets = world.setup.tickets },
         .tickets_v2 = world.setup.tickets_v2,
+        .tuning = world.setup.tuning,
         .early = world.setup.early,
     };
 }
