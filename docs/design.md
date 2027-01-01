@@ -2,7 +2,7 @@
 
 jumpgate is QUIC for Zig. It is built from the bottom, and four layers are here: `wire`, the bytes of the protocol,
 `connection`, one connection without I/O, `dispatch`, which sorts datagrams by
-connection, and `endpoint`, all of it over a socket. Its runtime closure is jumpgate → cloak, aegis → std.
+connection, and `endpoint`, all of it over a socket. Its runtime closure is jumpgate → cloak, almanac, aegis → std.
 
 This describes the implementation in this repository. Change it with the code when a rule changes.
 
@@ -23,6 +23,8 @@ One module, `jumpgate`, root `src/jumpgate.zig`. Each layer imports only those b
 
 - `endpoint` is a socket and the connections over it: two tasks, locks, waiting. It does its I/O through the `std.Io` it
   is given, but for one option of a socket std has no name for, and imports no package but aegis and cloak.
+
+Beside them, `qlog` writes down what a connection did. `connection` tells it and reads nothing back.
 
 `wire` knows nothing of keys: where one is needed, it says which bytes it
 works on.
@@ -469,6 +471,57 @@ So jumpgate keeps them apart from outside: a client's sessions of version 2 are 
 a server seals the tickets of version 2 with a ring of their own, `tickets_v2`, without which it gives none. Both are chosen
 when the handshake is made, by the version the client began in. Where the handshake then comes to the other, the server gives no
 ticket, and a client keeps none.
+
+## What a connection did, written down
+
+`qlog.Trace` holds the events of one connection as draft-ietf-quic-qlog-quic-events-16 names them, in JSON text sequences
+(draft-ietf-quic-qlog-main-schema-16 §11.2). The program makes it, in memory of its own, and gives it with the settings.
+
+**Without one a place costs a comparison with null.** No text is made and nothing is allocated. With one nothing is
+allocated either: the memory is the program's, `Trace.min_memory` at least.
+
+**The text is made where the thing happens**, in the connection's call, as a packet's frames lie in its buffer only until
+that is sealed or given back. Each record is made in a room of `Trace.max_record` bytes and put into a ring whole. A
+packet with more frames than that holds has the others counted, in `frames_left_out`.
+
+**Nobody waits.** One task takes out of the ring, with `follow` or `drain`, and the connection puts in, without a lock. The
+writer may be slow, or fail: where the ring is full an event is left out and counted, and the next that finds room has a
+`loglevel:warning` before it with their number in `events_left_out`. The draft has no field for that. A writer that failed ends `follow` at once, and so does a cancel, which a writer may
+have taken for itself; the connection never learns of it. It still has the trace then, so whoever owns the memory follows
+once more, with a writer that throws everything away.
+
+**A trace is one connection's.** Another that is given it is refused (`InvalidOptions`). It ends when the connection is let
+go of, which an endpoint does once the last packets are answered, and `follow` returns then. Where a server's list of
+versions ends a client's first attempt, that lets go of the trace at once and the second goes on in it: to the program both
+are one call of `connect`. The first attempt has no `connection_closed` then, but a `version_information` with the server's
+list and the version chosen.
+
+- `time` is in milliseconds since the connection began, by the clock its caller hands in. The header has the calendar's
+  time of that moment.
+- `group_id` is the id the client first sent to, which both ends know, so the two traces of a connection can be joined.
+- A path is a tuple: the first has the empty name, those after it `1`, `2` and so on. Eight are known at once. A packet that
+  is dropped has its sender in `details.remote` and names no tuple, as anybody can send one.
+- The numbers of recovery are read in `qlog/measures.zig` and nowhere else, after each ACK and each deadline. Only those
+  that changed are written.
+- Where a connection goes over to another version, a second `version_information` says so. A server's own parameters are told
+  before its client's have come, so the version it then names stands in a second `parameters_set`.
+- BBR's states are told under the draft's names, `startup`, `drain`, `probe_bw_down` and so on, and CUBIC's are the
+  schema's.
+- Frames and transport parameters go through a `switch` without an `else`, so a new one does not compile until the trace has
+  it.
+- A reason comes from the peer: it is escaped, and has 128 bytes at most.
+
+**What is not told.** Keys, tokens, reset tokens, and what CRYPTO, STREAM and DATAGRAM frames carry: of a token and of data
+there is the length. Not written either are `stream_data_moved`, `datagram_data_moved` and the spin bit's changes, parameters
+jumpgate does not know, `preferred_address`, whose definition has its token in it, and what comes once the connection is
+closing.
+
+**What a trace still tells** (§14 of the main schema). It has the peer's address and port, connection ids, the time and size
+of every packet and frame, and the words of a close. That is enough to say who spoke to whom and for how long, to find the
+same person in other records, and often to guess what was done. So a program logs the connections it has a reason to, makes
+it plain that it does, limits who reads the traces and how long they are kept, and encrypts them where they lie and where
+they go. Leaving addresses out afterwards does not make a trace anonymous. An event the program writes with `note` is as
+careful as the program is.
 
 ## Coming back
 

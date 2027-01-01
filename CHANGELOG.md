@@ -45,6 +45,11 @@ follow [Semantic Versioning](https://semver.org/).
 - BBRv3 (draft-ietf-ccwg-bbr-07) beside CUBIC, which stays the default: `controller: connection.Controller`, `.cubic` or
   `.bbr`, in `connection.Settings` and `endpoint.Tuning`. With `.bbr`, `sending().rate` is what the path was found to
   deliver.
+- `jumpgate.qlog.Trace`: what one connection did, as qlog in JSON text sequences, written by `follow` or `drain` into any
+  `std.Io.Writer`. A writer that is slow or fails costs events of the trace, which counts them, and not the connection.
+- `endpoint.Tuning.qlog` and `connection.Settings.qlog`: the trace a connection writes into. Null, as it is by default,
+  costs nothing but the look.
+- `Connection.note`, of both `Connection`s: an event of the program's own in the same trace.
 
 ### Changed
 

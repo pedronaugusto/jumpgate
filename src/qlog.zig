@@ -4,7 +4,8 @@
 //! nothing for it.
 //!
 //! A trace has no keys, no tokens and none of what streams, datagrams and the handshake carry. It still tells who spoke to
-//! whom, when and how much: see `Trace`'s place in docs/design.md, and keep traces as carefully as that deserves.
+//! whom, when and how much: see "What a connection did, written down" in
+//! docs/design.md, and keep traces as carefully as that deserves.
 
 pub const Trace = @import("qlog/Trace.zig");
 /// What a trace is made with besides its memory.

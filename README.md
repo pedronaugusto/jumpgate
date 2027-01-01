@@ -32,11 +32,15 @@ is BBRv3 (draft-ietf-ccwg-bbr-07), and without it the window is CUBIC's. CUBIC f
 packets are lost. BBR measures what the path delivers and its shortest round trip, sends at that pace and leaves the row
 short, and losses by chance cost it less speed. It is a draft, and may change with it.
 
+`qlog` writes down what a connection did, for the tools that read qlog. It is off unless a program gives a
+connection a trace: see [A connection's trace](#a-connections-trace).
+
 ## Install
 
 Requires Zig 0.17.1. Fetch with `zig fetch --save "git+https://github.com/pedronaugusto/jumpgate#v0.1.0"`, then obtain
 the `jumpgate` module through `b.dependency` and add it to your module's imports. It depends on
-[cloak](https://github.com/pedronaugusto/cloak), which has TLS 1.3 and the packets' ciphers, and on
+[cloak](https://github.com/pedronaugusto/cloak), which has TLS 1.3 and the packets' ciphers, on
+[almanac](https://github.com/pedronaugusto/almanac), which has the calendar, and on
 [aegis](https://github.com/pedronaugusto/aegis), a std-only library of checked types. See
 [the design](docs/design.md) for the layers and the rules by which a peer's bytes are read.
 
@@ -494,6 +498,34 @@ Bytes:
 
 An error of `Packets` drops a packet. An error of `Frames` or `Parameters` closes the connection.
 
+### A connection's trace
+
+| Name | Does |
+|---|---|
+| `qlog.Trace.init(memory, options)` | A trace for one connection, in at least `Trace.min_memory` bytes of the program's. `options` has its title and the schemas of the program's own events |
+| `Tuning.qlog`, `connection.Settings.qlog` | The trace a connection writes into. Null: none |
+| `trace.follow(io, writer, pause)` | Writes the trace as it grows, and returns once the connection is gone and all is written |
+| `trace.drain(writer)` | Writes what waits, for a program that has its own loop |
+| `connection.note(io, name, data)` | An event of the program's own in the same trace, as `"game:joined"` with a struct. Nothing without a trace |
+| `qlog.media_type`, `qlog.extension` | `application/qlog+json-seq` and `.sqlog` |
+
+Which connections are logged is the program's choice: make a `Trace`, set `.tuning = .{ .qlog = &trace }` for `connect` or
+`accept`, and run `follow` in a task once that call has returned, whether it gave a connection or an error. The trace and its
+memory stay where they are until `follow` has returned without an error, which is after the connection's `deinit`. The
+program opens the file and names it, also where the variable `QLOGDIR` is to say where: jumpgate reads no environment.
+
+A writer that is slow or fails does not hold up the connection. What finds no room is left out, and the trace says how many
+events that were. A writer's error, or a cancel, ends `follow` while the connection still has the trace: call it again with a
+`std.Io.Writer.Discarding` before the memory goes. 256 KiB and a `pause` of 100 ms are a beginning; a fast transfer wants
+more.
+
+A trace has no keys, no tokens and nothing of what streams and datagrams carry. **It does have addresses, connection ids,
+and the time and size of every packet**, which is enough to say who spoke to whom, when and how long. Log only what there is
+a reason to, limit who reads it and how long it is kept, and encrypt it. Put something random in a file's name: the
+connection's first id is chosen by the client.
+
+Without one, `sending()`, `census(io)` and `Handshake.failure` say how a connection fares and why none came.
+
 ## Limits
 
 - **Slices lie in the datagram** they were read from. Connection ids and reset tokens are values.
@@ -538,7 +570,6 @@ An error of `Packets` drops a packet. An error of `Frames` or `Parameters` close
 jumpgate is the transport: connections, streams and datagrams. What goes over them is the program's.
 
 - No HTTP/3.
-- No qlog. `sending()`, `census(io)` and `Handshake.failure` say how a connection fares and why none came.
 - No connection over several paths at once (multipath QUIC). A client goes over from one to another.
 - No congestion control but CUBIC and BBR, and no place to put another.
 - No TCP to fall back on where a network lets no UDP through.
@@ -552,7 +583,8 @@ it. CI builds the tests for Linux (x86_64, aarch64, x86 and riscv64), macOS and 
 
 ## Built with
 
-jumpgate ships with cloak (TLS 1.3 and the packets' ciphers) and aegis (units, limits, guarded state and preconditions).
+jumpgate ships with cloak (TLS 1.3 and the packets' ciphers), aegis (units, limits, guarded state and preconditions) and
+almanac (the calendar's time in a qlog file).
 [preflight](https://github.com/pedronaugusto/preflight) (the build and CI gate) and
 [shakedown](https://github.com/pedronaugusto/shakedown) (the tests and their simulated network) are dev dependencies, which a
 project that depends on jumpgate never sees.
