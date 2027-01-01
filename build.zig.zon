@@ -1,6 +1,6 @@
 .{
     .name = .jumpgate,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4e8e27556c3f82de,
     .paths = .{ "build.zig", "build.zig.zon", "src", "docs/design.md", "README.md", "CHANGELOG.md", "LICENSE" },
@@ -26,8 +26,8 @@
     },
     .tools = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.27.3#2a2ea521caee79aca62598e73f0bdd8c28af015b",
-            .hash = "preflight-0.27.3-LX1ZwlhGSwCsa1TtpI-hIB6CO2oGaQBAsbKIGbI01J1e",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.28.1#33f5b90fee310441ec88ee654b5074f76d8b14ad",
+            .hash = "preflight-0.28.1-LX1Zwnz7SwCjm9fUlSsgExoFMLZKirYMukAoWeVVS1C-",
         },
     },
 }

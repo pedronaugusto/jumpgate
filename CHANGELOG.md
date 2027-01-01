@@ -6,6 +6,8 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
 ### Breaking
 
 - `dispatch.Dispatch.addressToken`, `endpoint.Tokens.put` and `endpoint.Tokens.take` take the version of QUIC the token is
@@ -54,6 +56,8 @@ follow [Semantic Versioning](https://semver.org/).
 ### Changed
 
 - A packet of a version that is not spoken is answered with both versions, or those `endpoint.Options.versions` has.
+- almanac, which cloak brought in already, is a dependency of its own, for the calendar's time in a trace.
+- Developed on preflight 0.28.1.
 
 ## [0.1.0] - 2026-12-31
 
