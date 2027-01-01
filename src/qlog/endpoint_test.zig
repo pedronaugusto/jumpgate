@@ -228,3 +228,42 @@ test "a second attempt in a version the server speaks goes on with the trace" {
         }
     }.body);
 }
+
+test "whatever a connect has no memory for, its trace comes to an end" {
+    try play(.{ .server = .{ .is_serving = true, .versions = try .init(&.{.v2}) } }, struct {
+        fn body(io: Io, world: *World, _: Endpoint, _: *Forwarder) anyerror!void {
+            const memory = try gpa.alloc(u8, 4 * room);
+            defer gpa.free(memory);
+            var from = world.client_address;
+            from.setPort(50_001);
+            var is_passed = false;
+            for (0..10_000) |index| {
+                var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = index });
+                var trace: Trace = try .init(memory, .{});
+                const is_connected = made: {
+                    const endpoint = Endpoint.bind(failing.allocator(), io, &from, .{}) catch |err| {
+                        try expect.equal(error.OutOfMemory, err);
+                        continue;
+                    };
+                    defer endpoint.deinit(io);
+                    const connection = connect(io, world, endpoint, &trace) catch break :made false;
+                    connection.deinit(io);
+                    break :made true;
+                };
+                const stage = trace.stage.load(.acquire);
+                try std.testing.expect(stage == .unused or stage == .ended);
+                if (stage == .ended) {
+                    var log: Log = try .of(&trace);
+                    defer log.deinit();
+                    _ = try log.with("quic:connection_state_updated", "new", "closed");
+                    if (log.count("quic:version_information") == 2) is_passed = true;
+                }
+                if (!is_connected) continue;
+                // It failed between the two attempts as well.
+                try std.testing.expect(is_passed);
+                return;
+            }
+            return error.NeverConnected;
+        }
+    }.body);
+}

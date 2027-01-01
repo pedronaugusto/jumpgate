@@ -57,7 +57,8 @@ pub const Settings = struct {
     max_datagram_frame_size: u16 = 65535,
     /// Where what the connection does is written down, if anywhere. It serves one connection, and stays where it is as long
     /// as that is there. One that another connection had is `InvalidOptions`, but for one that ended with
-    /// `Ending.other_version`: the attempt in that version goes on with its trace.
+    /// `Ending.other_version`: the attempt in that version goes on with its trace. Where there is none, `Trace.giveUp` ends
+    /// it.
     qlog: ?*Trace = null,
 };
 

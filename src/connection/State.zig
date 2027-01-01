@@ -177,7 +177,9 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
     const settings: *const Settings = switch (options.*) {
         inline else => |*given| &given.settings,
     };
-    if (settings.qlog) |trace| if (!trace.canBegin(options.* == .client and options.client.after_negotiation != null)) return error.InvalidOptions;
+    var claimed = settings.qlog;
+    if (claimed) |trace| if (!trace.claim(options.* == .client and options.client.after_negotiation != null)) return error.InvalidOptions;
+    errdefer if (claimed) |trace| trace.giveBack();
     const role = std.meta.activeTag(options.*);
     const local_id = if (options.* == .client) options.client.local_id else options.server.local_id;
     const way: Path.Way = .{ .packet_ceiling = settings.packet_ceiling, .marks = settings.marks };
@@ -245,7 +247,8 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
         state.random.deinit();
         return err;
     };
-    if (state.trace) |trace| {
+    if (claimed) |trace| {
+        claimed = null;
         trace.begin(&.{
             .role = role,
             .now = now,

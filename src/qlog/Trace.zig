@@ -55,9 +55,9 @@ pub const InitError = error{
     InvalidOptions,
 };
 
-/// How far the trace is. It holds one connection and never begins anew. `between` is after an attempt that a server's list
-/// of versions ended: the next one goes on with it.
-const Stage = enum(u8) { unused, begun, between, ended };
+/// How far the trace is. It holds one connection and never begins anew. `taken` is while one is made that is to have it.
+/// `between` is after an attempt that a server's list of versions ended: the next one goes on with it.
+const Stage = enum(u8) { unused, taken, begun, between, ended };
 
 /// What a connection begins with.
 pub const Start = struct {
@@ -446,6 +446,8 @@ now: Instant = .epoch,
 options: Options,
 ring: Ring,
 stage: aegis.Atomic(Stage) = .init(.unused),
+/// What `stage` was before it was `taken`.
+was: Stage = .unused,
 started: Instant = .epoch,
 role: wire.Role = .client,
 versions: wire.VersionOrder = .{},
@@ -488,15 +490,6 @@ pub fn init(memory: []u8, options: Options) InitError!Trace {
     return .{ .options = options, .ring = .init(memory) };
 }
 
-/// Whether a connection may write into it. `is_second` is one that begins in a version a server named to the attempt before.
-pub fn canBegin(trace: *const Trace, is_second: bool) bool {
-    return switch (trace.stage.load(.acquire)) {
-        .unused => true,
-        .between => is_second,
-        .begun, .ended => false,
-    };
-}
-
 /// Writes what waits into `writer`, and does not flush it. One task at a time calls this or `follow`, beside the connection
 /// or after it. What the writer refused is not sure to be written whole, and the next call goes on behind it.
 pub fn drain(trace: *Trace, writer: *Writer) Writer.Error!void {
@@ -512,6 +505,9 @@ pub fn drain(trace: *Trace, writer: *Writer) Writer.Error!void {
 /// go of the trace and all of it is written and flushed: at once where no connection ever took it. So it is called after
 /// `connect` or `accept`, whether they failed or not.
 ///
+/// A connection that ended with `Ending.other_version` has not let go: the next attempt goes on with its trace. An endpoint
+/// ends that where it makes none. A program that drives `connection.Connection` itself does, with `giveUp`.
+///
 /// A writer that fails ends it with the writer's error, and so does a cancel, which a writer may have turned into an error
 /// of its own. Then the connection may still have the trace, whose memory stays where it is: a second call waits for the
 /// rest, and with a `std.Io.Writer.Discarding` it throws the rest away. Once this has returned without an error, the trace
@@ -523,7 +519,7 @@ pub fn follow(trace: *Trace, io: std.Io, writer: *Writer, pause: Span) (Writer.E
         if (stage == .unused) return;
         try trace.drain(writer);
         try writer.flush();
-        if (stage != .begun) return;
+        if (stage == .ended) return;
         try io.sleep(pause.toIoDuration(), .awake);
     }
 }
@@ -542,12 +538,20 @@ fn empty(trace: *Trace, writer: *Writer) Writer.Error!void {
 
 /// Writes an event of the program's own, at the connection's moment. The name has its schema's namespace before a colon;
 /// `data` becomes a JSON object, as `std.json` writes a struct. What is in it is the program's responsibility: a trace is
-/// read by people who are not to have keys, tokens or what users say.
+/// read by people who are not to have keys, tokens or what users say. A number that is infinite becomes the string `inf` or
+/// `-inf`, as one that is none becomes `nan`: JSON has neither.
 pub fn note(trace: *Trace, comptime name: []const u8, data: anytype) void {
     comptime if (!isName(name)) @compileError("an event is called namespace:name, in lower case, digits and single underscores: " ++ name);
     comptime if (std.mem.startsWith(u8, name, "quic:")) @compileError("the connection writes quic's events itself: " ++ name);
     comptime if (@typeInfo(@TypeOf(data)) != .@"struct") @compileError("an event's data is a struct");
-    trace.write(name, data);
+    const record = trace.make(name, data) orelse return;
+    var room: [max_record]u8 = undefined;
+    trace.add(quoteInfinite(record, &room) catch |err| switch (err) {
+        error.WriteFailed => {
+            trace.left_out +|= 1;
+            return;
+        },
+    });
 }
 
 /// Whether `name` is as the schema wants an event's: `[a-z][a-z0-9]*(_[a-z0-9]+)*` on both sides of one colon.
@@ -565,13 +569,40 @@ fn isWord(word: []const u8) bool {
     return true;
 }
 
+/// Ends the trace of an attempt that ended with `Ending.other_version`, where no other is made in that version: it is told as
+/// closed for that, and `follow` returns. It does nothing where another has the trace already, or the trace has ended.
+pub fn giveUp(trace: *Trace) void {
+    if (trace.stage.cmpxchgStrong(.between, .taken, .acquire, .monotonic) != null) return;
+    trace.closed(.{ .initiator = .local, .trigger = .version_mismatch });
+    trace.enter(.closed);
+    trace.stage.store(.ended, .release);
+}
+
 // What follows is the connection's side.
 
-/// The header, and the connection's beginning. An attempt in a version the server named goes on with the trace of the one
+/// Takes the trace for a connection that is being made, and says whether that has it. `is_second` is one that begins in a
+/// version a server named to the attempt before. `begin` or `giveBack` comes next.
+pub fn claim(trace: *Trace, is_second: bool) bool {
+    for ([_]Stage{ .unused, .between }) |free| {
+        if (free == .between and !is_second) break;
+        if (trace.stage.cmpxchgStrong(free, .taken, .acquire, .monotonic) != null) continue;
+        trace.was = free;
+        return true;
+    }
+    return false;
+}
+
+/// The connection that claimed the trace was not made: it is as it was before.
+pub fn giveBack(trace: *Trace) void {
+    aegis.assert.invariant(trace.stage.load(.monotonic) == .taken, "only what was claimed is given back");
+    trace.stage.store(trace.was, .release);
+}
+
+/// The header, and the connection's beginning, after `claim`. An attempt in a version the server named goes on with the trace of the one
 /// before it, and has no header of its own.
 pub fn begin(trace: *Trace, start: *const Start) void {
-    const is_second = trace.stage.load(.monotonic) == .between;
-    aegis.assert.invariant(trace.canBegin(is_second), "a trace holds one connection");
+    aegis.assert.invariant(trace.stage.load(.monotonic) == .taken, "a trace is claimed before it begins");
+    const is_second = trace.was == .between;
     trace.now = start.now;
     trace.role = start.role;
     trace.versions = start.versions;
@@ -908,14 +939,23 @@ fn writeHeader(trace: *Trace, start: *const Start) void {
 
 /// Writes one event, or counts it.
 fn write(trace: *Trace, comptime name: []const u8, data: anytype) void {
+    trace.add(trace.make(name, data) orelse return);
+}
+
+/// An event's record, in the draft. Null where it is too long for one, which is counted.
+fn make(trace: *Trace, comptime name: []const u8, data: anytype) ?[]const u8 {
     var writer: Writer = .fixed(&trace.draft);
     compose(&writer, .{ .time = trace.elapsed(), .name = name, .data = data }) catch |err| switch (err) {
         error.WriteFailed => {
             trace.left_out +|= 1;
-            return;
+            return null;
         },
     };
-    const record = writer.buffered();
+    return writer.buffered();
+}
+
+/// Puts a record into the ring, or counts its event.
+fn add(trace: *Trace, record: []const u8) void {
     // First the notice, so that the gap is where it was.
     if (trace.left_out > 0) {
         if (trace.ring.room() >= max_notice + record.len) trace.tellLeftOut();
@@ -944,6 +984,31 @@ fn tellLeftOut(trace: *Trace) void {
         error.WriteFailed => aegis.assert.never("the notice is short"),
     };
     if (trace.ring.put(writer.buffered())) trace.left_out = 0;
+}
+
+/// `record` with quotes around each `inf` and `-inf` that stands there bare, as `std.json` writes an infinite number. It is
+/// made in `room` where there is one.
+fn quoteInfinite(record: []const u8, room: []u8) Writer.Error![]const u8 {
+    if (std.mem.find(u8, record, "inf") == null) return record;
+    var writer: Writer = .fixed(room);
+    var rest = record;
+    var is_in_string = false;
+    while (rest.len > 0) {
+        const infinite: ?[]const u8 = if (is_in_string) null else for ([_][]const u8{ "inf", "-inf" }) |word| {
+            if (std.mem.startsWith(u8, rest, word)) break word;
+        } else null;
+        if (infinite) |word| {
+            try writer.print("\"{s}\"", .{word});
+            rest = rest[word.len..];
+            continue;
+        }
+        // What is escaped ends no string.
+        const len: usize = if (is_in_string and rest[0] == '\\') 2 else 1;
+        if (rest[0] == '"') is_in_string = !is_in_string;
+        try writer.writeAll(rest[0..len]);
+        rest = rest[len..];
+    }
+    return writer.buffered();
 }
 
 /// One record: a separator, a JSON text and a line's end (RFC 7464).

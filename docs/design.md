@@ -494,7 +494,8 @@ once more, with a writer that throws everything away.
 go of, which an endpoint does once the last packets are answered, and `follow` returns then. Where a server's list of
 versions ends a client's first attempt, that lets go of the trace at once and the second goes on in it: to the program both
 are one call of `connect`. The first attempt has no `connection_closed` then, but a `version_information` with the server's
-list and the version chosen.
+list and the version chosen. Where no second is made, as after early data or where there is no memory for it, the trace ends
+with a `connection_closed` for `version_mismatch`.
 
 - `time` is in milliseconds since the connection began, by the clock its caller hands in. The header has the calendar's
   time of that moment.

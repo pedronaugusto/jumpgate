@@ -26,7 +26,7 @@ pub const Ending = union(enum) {
     /// The server speaks no version this end does.
     no_common_version,
     /// The server does not speak the version this end began in, and says that it speaks this one. Another connection may
-    /// begin in it: `Options.Client.after_negotiation`.
+    /// begin in it: `Options.Client.after_negotiation`. Where none does, `qlog.Trace.giveUp` ends the trace, if there is one.
     other_version: wire.SpokenVersion,
     /// `finish` waited as long as it was to.
     unfinished,

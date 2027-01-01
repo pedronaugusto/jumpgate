@@ -7,6 +7,8 @@ const cloak = @import("cloak");
 const wire = @import("../wire.zig");
 const World = @import("../testing/World.zig");
 const Forwarder = @import("../testing/Forwarder.zig");
+const Log = @import("../testing/Log.zig");
+const Trace = @import("../qlog/Trace.zig");
 const Connection = @import("Connection.zig");
 const Endpoint = @import("Endpoint.zig");
 const Tokens = @import("Tokens.zig");
@@ -195,14 +197,28 @@ test "early data in a version the server gave up ends with the server's own, and
             var task = try server_io.concurrent(World.serve, .{ world, server_io, server });
             defer task.cancel(server_io) catch |err| std.log.debug("the server's task ended: {t}", .{err});
             forwarder.lead(world.middle.io(), &at);
+            const memory = try gpa.alloc(u8, 256 * 1024);
+            defer gpa.free(memory);
+            var trace: Trace = try .init(memory, .{});
             {
-                const connection: Connection = try endpoint.connect(io, &world.middle_address, world.connecting());
+                var traced = world.connecting();
+                traced.tuning.qlog = &trace;
+                const connection: Connection = try endpoint.connect(io, &world.middle_address, traced);
                 defer connection.deinit(io);
                 try expect.equal(.going, connection.early(io));
                 try expect.failure(error.ConnectionClosed, connection.confirmed(io));
                 try std.testing.expect(connection.ending(io).? == .other_version);
                 try expect.equal(Spoken.v2, connection.ending(io).?.other_version);
             }
+            // No second attempt has the trace, so this is its end.
+            var out: Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            try trace.follow(io, &out.writer, .literal("20ms"));
+            var log: Log = try .read(out.written());
+            defer log.deinit();
+            try log.check();
+            try Log.expectText(try log.first("quic:connection_closed"), "trigger", "version_mismatch");
+            _ = try log.with("quic:connection_state_updated", "new", "closed");
             var options = world.connecting();
             options.early = false;
             try expect.equal(false, try visit(io, endpoint, &world.middle_address, options, &.{ .v1, .v2 }, .v2));

@@ -1,5 +1,6 @@
 //! A trace by itself: its header, its events, what it does when its memory is full, and who writes it out.
 const std = @import("std");
+const aegis = @import("aegis");
 const expect = @import("shakedown").expect;
 const wire = @import("../wire.zig");
 const time = @import("../connection/time.zig");
@@ -26,6 +27,7 @@ const Bench = struct {
     }
 
     fn begin(bench: *Bench, role: wire.Role) !void {
+        try std.testing.expect(bench.trace.claim(false));
         bench.trace.begin(&.{
             .role = role,
             .now = beginning,
@@ -108,9 +110,8 @@ test "the header says what the file is, whose view it has and when it began" {
 test "a trace begins with the connection, its first path and its version" {
     var bench: Bench = undefined;
     try bench.init(.{});
-    try std.testing.expect(bench.trace.canBegin(false));
     try bench.begin(.client);
-    try std.testing.expect(!bench.trace.canBegin(false) and !bench.trace.canBegin(true));
+    try std.testing.expect(!bench.trace.claim(false) and !bench.trace.claim(true));
     var log = try bench.read();
     defer log.deinit();
     try Log.expectNone(log.records[0], "title");
@@ -127,6 +128,81 @@ test "a trace begins with the connection, its first path and its version" {
     try Log.expectText(own[1], "value", "6b3343cf");
     try Log.expectText(own[1], "name", "v2");
     try Log.expectNone(versions, "server_versions");
+}
+
+test "a trace is claimed once, and one that is given back is as it was" {
+    var bench: Bench = undefined;
+    try bench.init(.{});
+    for ([_]bool{ false, true }) |is_second| {
+        try std.testing.expect(bench.trace.claim(is_second));
+        try std.testing.expect(!bench.trace.claim(false) and !bench.trace.claim(true));
+        bench.trace.giveBack();
+    }
+    try bench.begin(.client);
+    bench.trace.pass();
+    try std.testing.expect(!bench.trace.claim(false));
+    try std.testing.expect(bench.trace.claim(true));
+    bench.trace.giveBack();
+    try std.testing.expect(!bench.trace.claim(false));
+    bench.trace.giveUp();
+    try std.testing.expect(!bench.trace.claim(false) and !bench.trace.claim(true));
+}
+
+/// How many of the traces a task is at.
+const Round = enum(u32) { none = 0, _ };
+
+/// Claims each of the traces that it can, as soon as the other task is at it too. Returns how many it got.
+fn claimEach(traces: []Trace, own: *aegis.Atomic(Round), other: *const aegis.Atomic(Round)) usize {
+    var got: usize = 0;
+    for (traces, 1..) |*trace, round| {
+        own.store(@fromBackingInt(@intCast(round)), .release); // safe: 500 traces
+        while (@backingInt(other.load(.acquire)) < round) std.atomic.spinLoopHint();
+        if (trace.claim(false)) got += 1;
+    }
+    return got;
+}
+
+test "of tasks that claim a trace at once, one has it" {
+    const io = std.testing.io;
+    var memory: [Trace.min_memory]u8 = undefined;
+    const traces = try gpa.alloc(Trace, 500);
+    defer gpa.free(traces);
+    // Nothing is written into any of them.
+    for (traces) |*trace| trace.* = try .init(&memory, .{});
+    var rounds: [2]aegis.Atomic(Round) = .{ .init(.none), .init(.none) };
+    var other = try io.concurrent(claimEach, .{ traces, &rounds[1], &rounds[0] });
+    const got = claimEach(traces, &rounds[0], &rounds[1]);
+    try expect.equal(traces.len, got + other.await(io));
+}
+
+test "an infinite number in an event of the program's is a string" {
+    var bench: Bench = undefined;
+    try bench.init(.{});
+    try bench.begin(.client);
+    const infinite = std.math.inf(f64);
+    bench.trace.note("game:info", .{
+        .best = infinite,
+        .all = [_]f64{ -infinite, 1.5, infinite },
+        .in = .{ .worst = -infinite, .text = "inf: \"inf\" \\", .none = std.math.nan(f64) },
+        .last = infinite,
+    });
+    // It fits as it is, and not with the quotes.
+    bench.trace.note("game:long", .{ .text = @as([Trace.max_record - 96]u8, @splat('a')), .all = @as([8]f64, @splat(infinite)) });
+    bench.trace.note("game:tick", .{});
+    var log = try bench.read();
+    defer log.deinit();
+    const told = try log.first("game:info");
+    try Log.expectText(told, "best", "inf");
+    const all = Log.at(told, "all").?.array.items;
+    try expect.equalSlices(u8, "-inf", all[0].string);
+    try expect.equal(@as(f64, 1.5), all[1].float);
+    try expect.equalSlices(u8, "inf", all[2].string);
+    try Log.expectText(told, "in.worst", "-inf");
+    try Log.expectText(told, "in.text", "inf: \"inf\" \\");
+    try Log.expectText(told, "in.none", "nan");
+    try Log.expectText(told, "last", "inf");
+    try expect.equal(@as(usize, 0), log.count("game:long"));
+    try Log.expectNumber(try log.first("loglevel:warning"), "events_left_out", 1);
 }
 
 test "a trace refuses too little memory and names it cannot write" {
@@ -440,6 +516,44 @@ test "a writer that fails ends the following at once, and a second call waits fo
     bench.trace.end();
     try following.await(io);
     try std.testing.expect(bench.trace.stage.load(.acquire) == .ended);
+}
+
+/// A writer that throws everything away, and says when it was first flushed.
+const Flushed = struct {
+    io: std.Io,
+    is_flushed: std.Io.Event = .unset,
+    writer: std.Io.Writer = .{ .vtable = &.{ .drain = drain, .flush = flush }, .buffer = &.{} },
+
+    fn drain(_: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        return std.Io.Writer.countSplat(data, splat);
+    }
+
+    fn flush(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const flushed: *Flushed = @fieldParentPtr("writer", writer);
+        flushed.is_flushed.set(flushed.io);
+    }
+};
+
+test "a trace is followed from one attempt to the next, and to its end where none comes" {
+    const io = std.testing.io;
+    for ([_]bool{ true, false }) |has_next| {
+        var bench: Bench = undefined;
+        try bench.init(.{});
+        try bench.begin(.client);
+        bench.trace.pass();
+        var flushed: Flushed = .{ .io = io };
+        var following = try io.concurrent(Trace.follow, .{ &bench.trace, io, &flushed.writer, .literal("1ms") });
+        // It has seen the trace between the two.
+        flushed.is_flushed.waitUncancelable(io);
+        if (has_next) {
+            try std.testing.expect(bench.trace.claim(true));
+            bench.trace.giveBack();
+        }
+        bench.trace.giveUp();
+        try following.await(io);
+        try std.testing.expect(bench.trace.stage.load(.acquire) == .ended);
+        try expect.equal(@as(usize, 0), bench.trace.ring.pending().len);
+    }
 }
 
 /// A writer that waits for ever, and has only one error for whatever ends that, as a file's has.

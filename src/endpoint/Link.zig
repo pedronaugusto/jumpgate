@@ -6,6 +6,7 @@
 //! system is called.
 const std = @import("std");
 const aegis = @import("aegis");
+const Trace = @import("../qlog/Trace.zig");
 const wire = @import("../wire.zig");
 const time = @import("../connection/time.zig");
 const list = @import("../connection/list.zig");
@@ -454,6 +455,8 @@ since: Instant = .epoch,
 is_yielding: bool = false,
 /// The program's handle's: the task that runs the rest of a client's handshake, where that began early.
 rest: ?Io.Future(void) = null,
+/// A client's trace, until another attempt has it. Whoever holds a share before the program has the link sets it.
+trace: ?*Trace = null,
 
 const Link = @This();
 
@@ -489,6 +492,8 @@ pub fn release(link: *Link) void {
     const gpa = link.gpa;
     const core = link.core.teardown();
     aegis.assert.invariant(core.waiters.first == null, "no task waits on a connection nobody has");
+    // Nobody makes the attempt its trace is kept for. Of any other end the trace may be the program's again by now.
+    if (link.trace) |trace| if (core.ending) |ending| if (ending == .other_version) trace.giveUp();
     if (core.machine) |machine| {
         machine.deinit();
         gpa.destroy(machine);

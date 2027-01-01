@@ -1321,6 +1321,8 @@ pub fn connect(hub: *Hub, io: Io, address: *const IpAddress, options: *const opt
         .connected => |link| return link,
         .other_version => |version| version,
     };
+    // The trace is kept for the second, which may come to nothing before it has that.
+    errdefer if (options.tuning.qlog) |trace| trace.giveUp();
     // Nothing of the first attempt is good for this one (RFC 9000 §6.2): it is another connection, with what is left of the
     // time.
     var again = options.*;
@@ -1370,10 +1372,12 @@ fn attempt(
         link.release();
     }
     try hub.begin(io, link, .{ .client = .{ .tls = options.tls, .early = options.early, .settings = settings, .address = link.address, .destination = first, .local_id = local, .token = token, .after_negotiation = after_negotiation } });
+    link.trace = options.tuning.qlog;
     hub.shakeFirst(io, link, options) catch |err| {
         if (err != error.HandshakeFailed) return err;
         if (link.hasNoRoute(io)) return error.NetworkUnreachable;
         const version = link.otherVersion(io) orelse return err;
+        link.trace = null;
         link.part(io);
         link.release();
         return .{ .other_version = version };
