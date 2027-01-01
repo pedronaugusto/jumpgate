@@ -9,6 +9,7 @@ const Lifetime = @import("Lifetime.zig");
 const Path = @import("Path.zig");
 const Handshaking = @import("Handshaking.zig");
 const Recovery = @import("Recovery.zig");
+const Trace = @import("../qlog/Trace.zig");
 
 /// What both roles set.
 pub const Settings = struct {
@@ -54,6 +55,10 @@ pub const Settings = struct {
     goes_to_preferred: bool = false,
     /// The largest datagram taken from the peer, with its frame's few bytes. 0: none are.
     max_datagram_frame_size: u16 = 65535,
+    /// Where what the connection does is written down, if anywhere. It serves one connection, and stays where it is as long
+    /// as that is there. One that another connection had is `InvalidOptions`, but for one that ended with
+    /// `Ending.other_version`: the attempt in that version goes on with its trace.
+    qlog: ?*Trace = null,
 };
 
 pub const Client = struct {

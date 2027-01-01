@@ -7,6 +7,7 @@ const list = @import("list.zig");
 const SendBuffer = @import("SendBuffer.zig");
 const Assembler = @import("Assembler.zig");
 const Urgency = @import("Urgency.zig").Urgency;
+const Trace = @import("../qlog/Trace.zig");
 const Allocator = std.mem.Allocator;
 const Range = @import("Ranges.zig").Range;
 const Instant = time.Instant;
@@ -39,6 +40,8 @@ controlled: Link = .{},
 marked: Link = .{},
 awaited: Link = .{},
 listed: Link = .{},
+/// The sides the connection's trace was told are closed.
+told_closed: std.enums.EnumSet(Trace.Side) = .empty,
 
 /// Whether `Streams.nextReadable` gives a stream.
 pub const Notice = enum {

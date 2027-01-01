@@ -523,6 +523,14 @@ pub fn updateKeys(connection: Connection, io: Io) void {
     connection.wake(io);
 }
 
+/// Writes an event of the program's own into the connection's trace, `Tuning.qlog`, as `qlog.Trace.note` says. Nothing
+/// without one.
+pub fn note(connection: Connection, io: Io, comptime name: []const u8, data: anytype) void {
+    var guard = connection.link.core.acquireUncancelable(io);
+    defer guard.deinit(io);
+    machineOf(&guard).note(clock.now(io), name, data);
+}
+
 // The end.
 
 /// Ends the connection now, with a code of the program's and words for a person, of which 128 bytes are kept. What was

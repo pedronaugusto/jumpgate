@@ -23,13 +23,13 @@ const loss_percent = 2;
 /// How many losses in a round trip end Startup, where they are more than that share too (StartupFullLossCnt).
 const startup_losses = 6;
 /// What is left of a bound when packets were lost, in percent (Beta).
-const beta_percent = 70;
+pub const beta_percent = 70;
 /// What is left free for others of the volume the path is known to take, in percent (Headroom).
 const headroom_percent = 15;
 /// How much slower than the path packets go, in percent, so that no row grows (PacingMarginPercent).
 const margin_percent = 1;
 /// The packets that may always be in flight (MinPipeCwnd).
-const least_packets = 4;
+pub const least_packets = 4;
 /// How long the least round trip is believed (MinRTTFilterLen), and how long it is measured anew (ProbeRTTDuration).
 const trip_kept: Span = .literal("10s");
 const trip_probe: Span = .literal("200ms");

@@ -129,6 +129,7 @@ pub fn isOver(connection: *const Connection) bool {
 fn at(connection: *Connection, now: Instant) void {
     const state = &connection.state;
     if (now.compare(state.now) == .gt) state.now = now;
+    if (state.trace) |trace| trace.now = state.now;
 }
 
 /// What the application should hear next.
@@ -770,6 +771,13 @@ pub fn ping(connection: *Connection) void {
 /// Changes the keys of 1-RTT packets as soon as that is allowed. It happens by itself before a cipher's limit.
 pub fn updateKeys(connection: *Connection) void {
     connection.state.is_update_wanted = true;
+}
+
+/// Writes an event of the program's own into the connection's trace, as `qlog.Trace.note` says. Nothing without one.
+pub fn note(connection: *Connection, now: Instant, comptime name: []const u8, data: anytype) void {
+    const trace = connection.state.trace orelse return;
+    connection.at(now);
+    trace.note(name, data);
 }
 
 /// Ends the connection now, with a code of the application's and words for a person, of which 128 bytes are kept. What

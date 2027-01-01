@@ -10,6 +10,8 @@ const Stream = @import("Stream.zig");
 const Builder = @import("Builder.zig");
 const Event = @import("Event.zig").Event;
 const Sent = @import("Sent.zig");
+const Trace = @import("../qlog/Trace.zig");
+const sides = @import("../qlog/sides.zig");
 const Fault = @import("Fault.zig");
 const Urgency = @import("Urgency.zig").Urgency;
 const Allocator = std.mem.Allocator;
@@ -207,6 +209,7 @@ is_newly_listed: bool = false,
 /// Streams that were finished, or reset with a part that is delivered, and of which the peer does not have all that was
 /// promised.
 unfinished: usize = 0,
+trace: ?*Trace = null,
 
 const Streams = @This();
 
@@ -264,6 +267,7 @@ fn peerWindow(streams: *const Streams, id: StreamId) u62 {
 /// one still does. Of those it held the application knows until it calls `letGoRefused`.
 pub fn restart(streams: *Streams, gpa: Allocator, now: Instant) void {
     var fresh: Streams = .init(streams.role, streams.limits, now);
+    fresh.trace = streams.trace;
     for (std.enums.values(Direction)) |direction| {
         fresh.local.getPtr(direction).is_wanting = streams.local.getPtrConst(direction).is_wanting;
     }
@@ -288,11 +292,13 @@ fn create(streams: *Streams, gpa: Allocator, now: Instant, id: StreamId) Allocat
     stream.is_early = streams.is_early;
     streams.by_id.putAssumeCapacity(id, stream);
     if (is_two_way) streams.two_way += 1;
+    if (streams.trace) |trace| sides.opened(trace, stream);
     return stream;
 }
 
 /// Lets go of a stream there is nothing left to say about.
 fn settle(streams: *Streams, gpa: Allocator, stream: *Stream) void {
+    if (streams.trace) |trace| sides.note(trace, stream);
     if (!stream.isDone()) return;
     streams.scheduled[@backingInt(stream.urgency)].remove(stream);
     streams.controlled.remove(stream);

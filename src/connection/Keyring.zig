@@ -11,6 +11,7 @@ const aegis = @import("aegis");
 const cloak = @import("cloak");
 const wire = @import("../wire.zig");
 const time = @import("time.zig");
+const Trace = @import("../qlog/Trace.zig");
 const Keys = cloak.tls.quic.Keys;
 const Instant = time.Instant;
 const Span = time.Span;
@@ -77,6 +78,7 @@ refused: u64 = 0,
 /// When the last phase's keys go, and that for early data.
 previous_until: ?Instant = null,
 early_until: ?Instant = null,
+trace: ?*Trace = null,
 
 const Keyring = @This();
 
@@ -102,6 +104,9 @@ pub fn goOver(keyring: *Keyring, role: wire.Role, version: Spoken, id: *const wi
     keyring.initial_write.drop();
     initInitial(&keyring.initial_write, role, version, id);
     keyring.listen(role, version, id);
+    const trace = keyring.trace orelse return;
+    if (keyring.hasGoneOver()) trace.versionIs(version);
+    trace.initialKeys();
 }
 
 /// Whether the connection goes on in another version than it began in.
@@ -140,10 +145,12 @@ pub fn install(keyring: *Keyring, space: Space, direction: Direction, suite: Sui
     slot.drop();
     slot.keys.init(ciphersOf(keyring.version), suite, secret);
     slot.is_live = true;
+    if (keyring.trace) |trace| trace.keysSet(if (direction == .write) .sending else .receiving, if (space == .handshake) .handshake_secret else .@"1rtt_secret");
     if (space != .application) return;
     keyring.suite = suite;
     // No early packet goes after one of these (§5.6).
     if (direction == .write) keyring.early.write.drop();
+    if (keyring.trace) |trace| if (direction == .write and !keyring.canReadEarly()) trace.keysDiscarded(.@"0rtt_secret");
     // Made before a packet asks for them, so that the time it takes tells nobody that the phase changed (§6.3).
     if (direction == .read) slot.follow(keyring.nextRead()) else slot.follow(&keyring.writes[keyring.phase ^ 1]);
 }
@@ -154,6 +161,7 @@ pub fn installEarly(keyring: *Keyring, direction: Direction, suite: Suite, secre
     slot.drop();
     slot.keys.init(ciphersOf(keyring.original), suite, secret);
     slot.is_live = true;
+    if (keyring.trace) |trace| trace.keysSet(if (direction == .write) .sending else .receiving, .@"0rtt_secret");
     keyring.suite = suite;
 }
 
@@ -161,6 +169,7 @@ pub fn installEarly(keyring: *Keyring, direction: Direction, suite: Suite, secre
 pub fn discardEarly(keyring: *Keyring) void {
     keyring.early.read.drop();
     keyring.early.write.drop();
+    if (keyring.trace) |trace| trace.keysDiscarded(.@"0rtt_secret");
     keyring.early_until = null;
 }
 
@@ -179,15 +188,18 @@ pub fn discard(keyring: *Keyring, space: Space) void {
         .initial => {
             for (&keyring.initial_reads.values) |*slot| slot.drop();
             keyring.initial_write.drop();
+            if (keyring.trace) |trace| trace.keysDiscarded(.initial_secret);
         },
         .handshake => {
             keyring.handshake.read.drop();
             keyring.handshake.write.drop();
+            if (keyring.trace) |trace| trace.keysDiscarded(.handshake_secret);
         },
         .application => {
             keyring.discardEarly();
             for (&keyring.reads) |*slot| slot.drop();
             for (&keyring.writes) |*slot| slot.drop();
+            if (keyring.trace) |trace| trace.keysDiscarded(.@"1rtt_secret");
         },
     }
 }
@@ -271,6 +283,7 @@ fn noteOpened(keyring: *Keyring, now: Instant, slot: *Slot, number: u62, keep: S
         // phase's (§6.2, §6.4).
         if (!keyring.is_answered or number < (keyring.opened_to orelse 0)) return error.KeyUpdateRefused;
         keyring.advance();
+        if (keyring.trace) |trace| trace.keysAdvanced(.remote_update);
     }
     if (keyring.opened_from == null and keyring.previousRead().is_live) keyring.previous_until = now.saturatingAdd(keep);
     keyring.opened_from = @min(keyring.opened_from orelse number, number);
@@ -304,6 +317,7 @@ pub fn canUpdate(keyring: *Keyring) bool {
 pub fn update(keyring: *Keyring) void {
     aegis.assert.invariant(keyring.canUpdate(), "keys change only once the last change is acknowledged");
     keyring.advance();
+    if (keyring.trace) |trace| trace.keysAdvanced(.local_update);
 }
 
 /// Whether so many packets were sealed in this phase that it is time for the next: seven eighths of the limit.
@@ -354,6 +368,7 @@ pub fn expire(keyring: *Keyring, now: Instant) void {
     if (time.isPast(keyring.early_until, now)) keyring.discardEarly();
     if (!time.isPast(keyring.previous_until, now)) return;
     keyring.previousRead().drop();
+    if (keyring.trace) |trace| trace.oldKeysDiscarded();
     keyring.previous_until = null;
 }
 

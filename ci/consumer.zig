@@ -1,5 +1,5 @@
 //! What a project that depends on jumpgate and nothing else writes. Built by `zig build check-consumer` with no
-//! packages to fetch beyond aegis and cloak, so jumpgate's build.zig works without any of its development's packages.
+//! packages to fetch beyond aegis, almanac and cloak, so jumpgate's build.zig works without any of its development's packages.
 const std = @import("std");
 const jumpgate = @import("jumpgate");
 

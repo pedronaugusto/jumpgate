@@ -23,6 +23,9 @@ const options_file = @import("Options.zig");
 const Options = options_file.Options;
 const Settings = options_file.Settings;
 const AddressToken = @import("AddressToken.zig");
+const Trace = @import("../qlog/Trace.zig");
+const measures = @import("../qlog/measures.zig");
+const ending_of = @import("../qlog/ending.zig");
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
 const Instant = time.Instant;
@@ -165,6 +168,7 @@ finishing: ?Finishing = null,
 fault_frame: wire.frame.Type = .padding,
 max_datagram_frame_size: u16,
 news: News = .{},
+trace: ?*Trace = null,
 
 const State = @This();
 
@@ -173,6 +177,7 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
     const settings: *const Settings = switch (options.*) {
         inline else => |*given| &given.settings,
     };
+    if (settings.qlog) |trace| if (!trace.canBegin(options.* == .client and options.client.after_negotiation != null)) return error.InvalidOptions;
     const role = std.meta.activeTag(options.*);
     const local_id = if (options.* == .client) options.client.local_id else options.server.local_id;
     const way: Path.Way = .{ .packet_ceiling = settings.packet_ceiling, .marks = settings.marks };
@@ -192,6 +197,8 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
         .random = .init(.init(settings.seed)),
         .handshaking = undefined,
         .recovery = undefined,
+        .keyring = .{ .trace = settings.qlog },
+        .trace = settings.qlog,
         .streams = .init(role, settings.streams, now),
         .datagrams = .{ .limits = settings.datagrams },
         .ids = .init(if (options.* == .client) options.client.destination else .empty),
@@ -216,6 +223,8 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
     state.lifetime.kept_for = settings.keep_alive_for;
     state.recovery = .init(now, state.random.exposeMut().random());
     state.recovery.choose(now, settings.controller);
+    state.recovery.trace = settings.qlog;
+    state.streams.trace = settings.qlog;
     if (settings.marks) state.recovery.marks.phase = .testing;
     const versions: Handshaking.Versions = switch (options.*) {
         .client => |*client| .{
@@ -236,6 +245,20 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
         state.random.deinit();
         return err;
     };
+    if (state.trace) |trace| {
+        trace.begin(&.{
+            .role = role,
+            .now = now,
+            .wall = settings.wall,
+            .versions = settings.versions,
+            .version = versions.original,
+            .original = &state.original,
+            .local_id = &state.local_id,
+            .remote = .{ .address = &state.path.address, .via = state.path.way.number },
+        });
+        trace.parametersSet(role, &parameters);
+        measures.begin(trace, &state.recovery);
+    }
     state.keyring.installInitial(role, versions.original, state.firstId());
     // The client's hello is ready before anything comes.
     if (role == .server) return;
@@ -256,8 +279,19 @@ pub fn deinit(state: *State) void {
     state.recovery.deinit(gpa);
     state.handshaking.deinit(gpa);
     state.keyring.deinit();
+    if (state.trace) |trace| trace.end();
     state.random.deinit();
     state.* = undefined;
+}
+
+/// Lets go of the trace for the attempt that comes after this one, in a version the server speaks.
+pub fn passTrace(state: *State) void {
+    const trace = state.trace orelse return;
+    trace.pass();
+    state.trace = null;
+    state.keyring.trace = null;
+    state.recovery.trace = null;
+    state.streams.trace = null;
 }
 
 /// Where the client sends until it hears from the server. One that answers a Retry sends to the id the Retry gave, and both
@@ -342,6 +376,7 @@ pub fn close(state: *State, ending: Lifetime.Ending, reason: []const u8) void {
 /// The connection is over for datagrams: those that wait are dropped, and of those on their way nobody will hear. Each
 /// that has a number is told of, so that whoever keeps something for it can let go.
 pub fn endDatagrams(state: *State) void {
+    if (state.trace) |trace| ending_of.note(trace, &state.lifetime, state.handshaking.alert());
     state.datagrams.dropAll(state.now);
     const sent = &state.recovery.spaces.getPtr(.application).sent;
     var packets = sent.walk(0);
@@ -502,6 +537,7 @@ pub fn move(state: *State, arrival: *const Arrival, number: u62) Fault.Error!voi
         state.kept.?.ask(state.now, wait, until);
     }
     state.path = next;
+    if (state.trace) |trace| trace.migrated(.migration_started, .{ .address = &state.path.address, .via = state.path.way.number });
     state.path.ask(state.now, wait, until);
     state.moved_by = number;
     if (next.is_measured) state.recovery.comeBack() else state.recovery.goAside(state.now);
@@ -533,6 +569,7 @@ fn changeOver(state: *State, next: *const Path) Fault.Error!void {
     state.moved_by = null;
     state.echo = null;
     state.noteMove(before);
+    if (state.trace) |trace| trace.migrated(.migration_complete, .{ .address = &state.path.address, .via = state.path.way.number });
     state.beginAnew();
     try state.letGo(&left);
 }
@@ -585,6 +622,7 @@ fn patience(state: *const State) Span {
 /// The peer is where it was, or is not where it seemed to have gone. What came and went there, and what it was asked, is
 /// remembered: its answer may be on its way.
 fn goBack(state: *State) void {
+    if (state.trace) |trace| trace.migrated(.migration_abandoned, .{ .address = &state.path.address, .via = state.path.way.number });
     state.path.rest();
     state.tried = state.path;
     state.path = state.kept orelse aegis.assert.never("an address that is not proven is used only while another is kept");
@@ -644,6 +682,7 @@ pub fn heardResponse(state: *State, data: *const Path.Data) Fault.Error!void {
         state.kept = null;
         try state.remember(left);
         state.noteMove(&left);
+        if (state.trace) |trace| trace.migrated(.migration_complete, .{ .address = &state.path.address, .via = state.path.way.number });
     }
     // Before the round trip that was known is forgotten.
     const wait = state.recovery.rtt.probeTimeout();
@@ -857,6 +896,7 @@ fn followEarly(state: *State) void {
     const known = if (state.role == .client) &handshaking.remembered else &handshaking.peer;
     state.streams.is_early = true;
     state.streams.allow(if (known.*) |*parameters| parameters else aegis.assert.never("early data goes by limits that are known"));
+    if (state.trace) |trace| if (state.role == .client) trace.parametersRestored(&known.*.?);
     state.news.early = .ready;
 }
 
@@ -884,6 +924,8 @@ fn settleEarly(state: *State) void {
 fn connect(state: *State) Fault.Error!void {
     state.agreed = state.handshaking.peer orelse aegis.assert.never("a handshake is not complete without the peer's parameters");
     const parameters = &state.agreed.?;
+    if (state.trace) |trace| trace.parametersSet(state.role.peer(), parameters);
+    if (state.trace) |trace| trace.enter(.handshake_complete);
     state.settleEarly();
     state.streams.allow(parameters);
     state.streams.tellOpenable();
@@ -909,6 +951,7 @@ fn connect(state: *State) Fault.Error!void {
 pub fn confirm(state: *State) void {
     if (state.is_confirmed) return;
     state.is_confirmed = true;
+    if (state.trace) |trace| trace.enter(.handshake_confirmed);
     state.is_seen = true;
     state.path.is_validated = true;
     state.news.confirmed = true;

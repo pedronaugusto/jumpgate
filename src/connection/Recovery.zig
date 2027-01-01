@@ -17,6 +17,7 @@ const Missing = @import("Missing.zig");
 const PacketSize = @import("PacketSize.zig");
 const Pacer = @import("Pacer.zig");
 const Sent = @import("Sent.zig");
+const Trace = @import("../qlog/Trace.zig");
 const Allocator = std.mem.Allocator;
 const Instant = time.Instant;
 const Span = time.Span;
@@ -126,6 +127,7 @@ loss: f64 = 0,
 /// Whether packets go another way than the one all this is known of, to an address that is not proven. What came from there
 /// bounds what goes, not the window, and those packets take no room in it and measure nothing.
 is_aside: bool = false,
+trace: ?*Trace = null,
 
 const Recovery = @This();
 
@@ -525,6 +527,7 @@ fn findLost(recovery: *Recovery, gpa: Allocator, now: Instant, name: SpaceName, 
             space.lost_at = old_at;
             break;
         }
+        if (recovery.trace) |trace| trace.lost(name, packet.number, packet.is_beyond, if (largest - packet.number >= apart) .reordering_threshold else .time_threshold);
         try recovery.lose(gpa, now, name, packet, lasting, &losses, owner);
         place = index + 1;
     }
@@ -806,7 +809,7 @@ pub fn limit(recovery: *Recovery) void {
 }
 
 /// How fast packets go: with CUBIC a little more than a window for each round trip, and twice that while the window doubles.
-fn pace(recovery: *const Recovery) Pacer.Pace {
+pub fn pace(recovery: *const Recovery) Pacer.Pace {
     switch (recovery.control) {
         .cubic => {},
         // A float holds each rate below 2^53 to the byte.

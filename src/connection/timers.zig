@@ -1,6 +1,7 @@
 //! What time alone brings about: when that is, and doing it.
 const time = @import("time.zig");
 const State = @import("State.zig");
+const measures = @import("../qlog/measures.zig");
 const Instant = time.Instant;
 
 /// The next moment `expire` or `send` has something to do that nothing else will set off. Null: none.
@@ -27,5 +28,6 @@ pub fn expire(state: *State) void {
     state.datagrams.expire(state.now);
     state.expirePaths() catch |err| return state.fail(err);
     state.recovery.expire(state.gpa, state.now, state.situation(0), state) catch |err| return state.fail(err);
+    if (state.trace) |trace| measures.note(trace, &state.recovery);
     state.settleFinish();
 }

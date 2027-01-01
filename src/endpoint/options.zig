@@ -7,6 +7,7 @@ const Settings = @import("../connection/Options.zig").Settings;
 const Handshaking = @import("../connection/Handshaking.zig");
 const Lifetime = @import("../connection/Lifetime.zig");
 const PacketSize = @import("../connection/PacketSize.zig");
+const Trace = @import("../qlog/Trace.zig");
 const Dispatch = @import("../dispatch/Dispatch.zig");
 const Tokens = @import("Tokens.zig");
 const clock = @import("clock.zig");
@@ -115,6 +116,10 @@ pub const Tuning = struct {
     /// with everything the connection has. `Connection.moves` says so. It is off, as such an address is the server's word
     /// alone, and may be one of the client's own network: for a server the program trusts, as a game does its own.
     goes_to_preferred: bool = false,
+    /// Where what this one connection does is written down, if anywhere: see `qlog`. It and its memory stay where they are
+    /// until `Trace.follow` has returned without an error, which is after the connection was let go. One that another
+    /// connection had is `InvalidOptions`.
+    qlog: ?*Trace = null,
 
     pub fn settings(tuning: *const Tuning, io: Io, abilities: *const Abilities) Io.RandomSecureError!Settings {
         var seed: [32]u8 = undefined;
@@ -133,6 +138,7 @@ pub const Tuning = struct {
             .marks = abilities.marks,
             .pins_peer = tuning.pins_peer,
             .goes_to_preferred = tuning.goes_to_preferred,
+            .qlog = tuning.qlog,
         };
     }
 };

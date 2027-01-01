@@ -103,6 +103,7 @@ fn trySize(state: *State, buffer: []u8) Fault.Error!?Outgoing {
     const finished = draft.finish(builder.used, size) catch |err| switch (err) {
         error.NoSpaceLeft => aegis.assert.never("the frame was written into the draft's own room"),
     };
+    if (state.trace) |trace| trace.sent(.{ .finished = &finished, .header = &header, .number = number, .number_len = truncated.len.bytes(), .to = .{ .address = &state.path.address, .via = state.path.way.number }, .is_mtu_probe = true });
     try state.keyring.seal(&finished, number);
     state.recovery.sent(state.now, .application, .{
         .size = size,
@@ -161,6 +162,7 @@ fn tryPath(state: *State, path: *Path, buffer: []u8) Fault.Error!?Outgoing {
     const finished = draft.finish(builder.used, if (is_full) allowed else 0) catch |err| switch (err) {
         error.NoSpaceLeft => aegis.assert.never("the frames were written into the draft's own room"),
     };
+    if (state.trace) |trace| trace.sent(.{ .finished = &finished, .header = &header, .number = number, .number_len = truncated.len.bytes(), .to = .{ .address = &path.address, .via = path.way.number } });
     try state.keyring.seal(&finished, number);
     const is_here = path == &state.path;
     state.recovery.sent(state.now, .application, .{
@@ -279,6 +281,7 @@ fn writePacket(state: *State, space: Space, buffer: []u8, plan: *Plan, is_last: 
     const finished = draft.finish(builder.used, least) catch |err| switch (err) {
         error.NoSpaceLeft => aegis.assert.never("the frames were written into the draft's own room"),
     };
+    if (state.trace) |trace| trace.sent(.{ .finished = &finished, .header = &header, .number = number, .number_len = truncated.len.bytes(), .to = .{ .address = &state.path.address, .via = state.path.way.number }, .is_probe = state.recovery.isProbing(space) });
     try state.keyring.seal(&finished, number);
     if (largest) |reported| {
         state.acks.getPtr(space).sent();
@@ -523,6 +526,7 @@ fn writeFarewell(state: *State, space: Space, buffer: []u8, least: usize) ?usize
     const finished = draft.finish(builder.used, least) catch |err| switch (err) {
         error.NoSpaceLeft => aegis.assert.never("the frame was written into the draft's own room"),
     };
+    if (state.trace) |trace| trace.sent(.{ .finished = &finished, .header = &header, .number = number, .number_len = truncated.len.bytes(), .to = .{ .address = &state.path.address, .via = state.path.way.number } });
     state.keyring.seal(&finished, number) catch |err| switch (err) {
         error.CipherWornOut => return null,
     };

@@ -9,6 +9,8 @@ const State = @import("State.zig");
 const Fault = @import("Fault.zig");
 const Keyring = @import("Keyring.zig");
 const LocalIds = @import("LocalIds.zig");
+const Trace = @import("../qlog/Trace.zig");
+const measures = @import("../qlog/measures.zig");
 const Instant = time.Instant;
 const Arrival = State.Arrival;
 const Space = wire.packet_number.Space;
@@ -37,6 +39,7 @@ pub fn receive(state: *State, told: Instant, via: u8, from: *const std.Io.net.Ip
             // One packet is dropped, and what follows it read (§12.2).
             error.Truncated, error.NoFixedBit, error.NoSample, error.OtherDestination, error.EmptyRetryToken, error.NoVersions, error.ConnectionIdTooLong => {
                 state.unreadable += 1;
+                if (state.trace) |trace| trace.dropped(.{}, null, from, if (err == error.OtherDestination) .connection_unknown else .invalid);
                 continue;
             },
         }) orelse break;
@@ -52,6 +55,7 @@ pub fn receive(state: *State, told: Instant, via: u8, from: *const std.Io.net.Ip
             .negotiation => |*negotiation| receiveNegotiation(state, negotiation),
             .unsupported => .dropped,
         };
+        if (state.trace) |trace| if (outcome == .dropped and packet != .sealed) trace.dropped(.ofOther(&packet), null, from, if (packet == .unsupported) .unsupported else .rejected);
         if (outcome == .opened) is_opened = true;
     }
     if (!is_opened) checkReset(state, datagram);
@@ -68,25 +72,30 @@ fn checkReset(state: *State, datagram: []const u8) void {
 }
 
 fn receiveSealed(state: *State, sealed: *const Sealed, arrival: *const Arrival) Fault.Error!Outcome {
-    if (!isForUs(state, sealed, arrival.len)) return .dropped;
+    if (!isForUs(state, sealed, arrival.len)) return drop(state, sealed, arrival, .invalid);
     const space = sealed.type.space();
     switch (readiness(state, sealed)) {
         .now => {},
         .later => {
+            const waiting = state.too_soon.len();
             try state.keepForLater(sealed.bytes, arrival.*);
+            if (state.too_soon.len() == waiting) return drop(state, sealed, arrival, .keys_unavailable);
+            if (state.trace) |trace| trace.buffered(sealed.type, sealed.bytes.len);
             return .dropped;
         },
-        .never => return .dropped,
+        .never => return drop(state, sealed, arrival, .keys_unavailable),
     }
     const acks = state.acks.getPtr(space);
     if (sealed.type == .initial) listen(state, sealed);
     const keep = state.probeTimeout().saturatingMul(Keyring.kept_timeouts);
-    const opened = try state.keyring.open(state.now, sealed, acks.largest(), keep) orelse return .dropped;
+    const opened = try state.keyring.open(state.now, sealed, acks.largest(), keep) orelse return drop(state, sealed, arrival, .decryption_failure);
     if (acks.isDuplicate(opened.number)) {
+        _ = drop(state, sealed, arrival, .duplicate);
         if (sealed.type == .one_rtt) state.heardTwice(opened.number.int(), arrival);
         return .opened;
     }
     try opened.unmasked.checkReserved();
+    if (state.trace) |trace| trace.received(.{ .sealed = sealed, .unmasked = &opened.unmasked, .number = opened.number, .payload = opened.payload, .from = .{ .address = &arrival.from, .via = arrival.via }, .was_kept = arrival.at.compare(state.now) == .lt });
     noteSource(state, sealed);
     noteVersion(state, sealed);
     // Only the client has the Handshake keys, and it has them from an address that is its own (§8.1).
@@ -111,6 +120,12 @@ fn receiveSealed(state: *State, sealed: *const Sealed, arrival: *const Arrival) 
     acks.cameAt(opened.number, arrival.at);
     try goOn(state);
     return .opened;
+}
+
+/// Tells the trace of a packet nothing is done with.
+fn drop(state: *State, sealed: *const Sealed, arrival: *const Arrival, why: Trace.Drop) Outcome {
+    if (state.trace) |trace| trace.dropped(.of(sealed), sealed.bytes.len, &arrival.from, why);
+    return .dropped;
 }
 
 fn readiness(state: *const State, sealed: *const Sealed) Readiness {
@@ -283,6 +298,7 @@ fn receiveAck(state: *State, space: Space, ack: *const wire.ack.Ack, arrival: *c
     if (space == .handshake) state.is_seen = true;
     const before = state.recovery.largestAcknowledged(space);
     try state.recovery.acknowledge(state.gpa, state.now, space, ack, held, state.situation(state.spare()), state);
+    if (state.trace) |trace| measures.note(trace, &state.recovery);
     if (space != .application) return;
     state.keyring.acknowledged(ack.largest);
     const is_news = if (before) |last| ack.largest.order(last) == .gt else true;
@@ -299,6 +315,7 @@ fn receiveRetry(state: *State, retry: *const wire.packet.Retry) Fault.Error!Outc
         error.InvalidConnectionId => aegis.assert.never("an id has 20 bytes at most in both versions"),
     };
     if (!aegis.secret.equal(wire.packet.tag_len, &expected, retry.tag).declassify("a Retry with a bad tag is dropped")) return .dropped;
+    if (state.trace) |trace| trace.receivedRetry(retry);
     // It takes the place of an earlier connection's (§8.1.3).
     state.token = .init;
     state.token.appendSlice(retry.token) catch aegis.assert.never("the token's length was checked, and there is one Retry");
@@ -326,7 +343,10 @@ fn receiveNegotiation(state: *State, negotiation: *const wire.invariant.Negotiat
     while (listed.next()) |version| if (version.spoken()) |spoken| {
         _ = offered.add(spoken);
     };
-    state.lifetime.end(if (versions.own.choose(&offered)) |version| .{ .other_version = version } else .no_common_version);
+    const version = versions.own.choose(&offered);
+    if (state.trace) |trace| trace.receivedVersions(negotiation, version);
+    state.lifetime.end(if (version) |other| .{ .other_version = other } else .no_common_version);
+    if (version != null) state.passTrace();
     state.endDatagrams();
     return .opened;
 }

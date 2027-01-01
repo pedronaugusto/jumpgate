@@ -1,17 +1,23 @@
 const std = @import("std");
 
-/// What a project that depends on jumpgate builds: the `jumpgate` module, which imports aegis and cloak.
+/// What a project that depends on jumpgate builds: the `jumpgate` module, which imports aegis, almanac and cloak.
 /// The tests, checks and gate are `dev`'s.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const module = b.addModule("jumpgate", .{ .root_source_file = b.path("src/jumpgate.zig"), .target = target, .optimize = optimize });
     module.addImport("aegis", aegisModule(b, target, optimize));
+    module.addImport("almanac", almanacModule(b, target, optimize));
     module.addImport("cloak", cloakModule(b, target, optimize));
 }
 
 fn aegisModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
     return p.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis");
+}
+
+/// The calendar, for the time at which a qlog file begins.
+fn almanacModule(p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    return p.dependency("almanac", .{ .target = target, .optimize = optimize }).module("almanac");
 }
 
 /// TLS and the packets' ciphers.
@@ -27,6 +33,7 @@ fn testModule(b: *std.Build, p: *std.Build, target: std.Build.ResolvedTarget, op
         .optimize = optimize,
         .imports = &.{
             .{ .name = "aegis", .module = aegisModule(p, target, optimize) },
+            .{ .name = "almanac", .module = almanacModule(p, target, optimize) },
             .{ .name = "cloak", .module = cloakModule(p, target, optimize) },
             .{ .name = "shakedown", .module = b.dependency("shakedown", .{ .target = target, .optimize = optimize }).module("shakedown") },
         },
@@ -66,7 +73,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         check.dependOn(&example.step);
     }
     b.getInstallStep().dependOn(&tests.step);
-    // A project that depends on jumpgate by path, with aegis and cloak to fetch: the build a consumer gets.
+    // A project that depends on jumpgate by path, with aegis, almanac and cloak to fetch: the build a consumer gets.
     tools.preflight.addConsumerCheck(b, p, .{ .package = "jumpgate", .program = p.path("ci/consumer.zig") });
     // CI's nightly run fuzzes the properties and runs the tests under ThreadSanitizer.
     tools.preflight.addCi(b, p, .{
