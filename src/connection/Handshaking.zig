@@ -429,8 +429,9 @@ fn settle(handshaking: *Handshaking, keyring: *Keyring, peer: *const wire.Parame
 fn checkVersions(handshaking: *const Handshaking, keyring: *const Keyring, said: ?*const wire.Parameters.VersionInformation) error{VersionMismatch}!void {
     const is_second = handshaking.versions.is_second;
     const server = said orelse {
-        // A server of version 1 alone need not know the parameter: it counts as one that lists that version (§8).
-        if (is_second and keyring.version != .v1) return error.VersionMismatch;
+        // A server of version 1 alone need not know the parameter: where the attempt began in that version, it counts as one
+        // that lists it (§8).
+        if (is_second and (keyring.original != .v1 or keyring.version != .v1)) return error.VersionMismatch;
         return;
     };
     if (server.chosen != keyring.version.number()) return error.VersionMismatch;

@@ -281,6 +281,16 @@ test "after a list of versions the server has to say its own, but for one that s
     while (pair.client.state.lifetime.isAlive()) try pair.step();
     try pair.expectFault(.client, error.VersionMismatch, .version_negotiation_error);
 
+    // Version 1, and nothing, after a beginning in another.
+    var back: Pair = undefined;
+    setup = try between(&.{ .v1, .v2 }, &.{ .v1, .v2 });
+    setup.after_negotiation = .v2;
+    try back.init(setup);
+    defer back.deinit();
+    (try information(answer(&back), .v2, 2))[0] = no_parameter;
+    while (back.client.state.lifetime.isAlive()) try back.step();
+    try back.expectFault(.client, error.VersionMismatch, .version_negotiation_error);
+
     // Version 1, and nothing (RFC 9368 §8).
     var old: Pair = undefined;
     setup = try between(&.{ .v2, .v1 }, &.{.v1});
