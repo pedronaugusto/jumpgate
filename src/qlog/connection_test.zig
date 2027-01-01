@@ -337,6 +337,33 @@ test "what gets lost is told by its number, and a probe as such" {
     try std.testing.expect(is_backing_off);
 }
 
+test "recovery is told from a loss until something sent after it arrives" {
+    var told: Told = undefined;
+    try told.init(plenty);
+    defer told.deinit();
+    {
+        var pair: Pair = undefined;
+        try pair.init(told.setup(.{}));
+        defer pair.deinit();
+        try pair.handshake();
+        try play(&pair, 20);
+        pair.is_cut = true;
+        const id = try pair.client.open(.unidirectional);
+        _ = try pair.client.write(id, "lost");
+        // The next packet goes so late that its ACK tells of the loss, and no timer.
+        try pair.pass(.literal("16ms"));
+        pair.is_cut = false;
+        try play(&pair, 20);
+    }
+    var log = try told.read(.client);
+    defer log.deinit();
+    var states = log.all("quic:congestion_state_updated");
+    for ([_][]const u8{ "slow_start", "recovery", "congestion_avoidance" }) |name| {
+        try Log.expectText(states.next() orelse return error.NoState, "new", name);
+    }
+    try std.testing.expect(states.next() == null);
+}
+
 test "what recovery goes by is told at the beginning, and then as it changes" {
     var told: Told = undefined;
     try told.init(plenty);
@@ -563,7 +590,7 @@ test "an attempt that a server's list ended leaves its trace to the next one, an
         const negotiation: wire.invariant.Offer = .{ .destination = Pair.client_id.slice(), .source = Pair.original.slice(), .versions = &.{.v2} };
         try negotiation.write(&w);
         pair.bring(.client, w.buffered());
-        try std.testing.expect(!told.client.canBegin(false) and told.client.canBegin(true));
+        try std.testing.expect(told.client.stage.load(.acquire) == .between);
     }
     var fresh: Pair = undefined;
     try expect.failure(error.InvalidOptions, fresh.init(.{ .client = told.setup(.{}).client }));
@@ -845,7 +872,7 @@ test "a trace serves one connection, and one that is refused leaves it unused" {
     const endless: [4096]u8 = @splat(1);
     var refused: Pair = undefined;
     try expect.failure(error.InvalidOptions, refused.init(told.setup(.{ .token = &endless })));
-    try std.testing.expect(told.client.canBegin(false) and told.server.canBegin(false));
+    try std.testing.expect(told.client.stage.load(.acquire) == .unused and told.server.stage.load(.acquire) == .unused);
     {
         var pair: Pair = undefined;
         try pair.init(told.setup(.{}));
@@ -878,5 +905,5 @@ test "the program's events stand in the connection's trace, and go nowhere witho
     defer log.deinit();
     try expect.equal(@as(usize, 1), log.count("game:tick"));
     try Log.expectNumber(try log.first("game:tick"), "number", 7);
-    try std.testing.expect(told.server.canBegin(false));
+    try std.testing.expect(told.server.stage.load(.acquire) == .unused);
 }

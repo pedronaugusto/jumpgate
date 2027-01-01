@@ -30,8 +30,7 @@ fn read(recovery: *const Recovery) Reading {
             .pacing_rate = @intFromFloat(@min(8 * recovery.pace().rate, most_bits)), // safe: between 0 and `most_bits`
         },
         .congestion = switch (recovery.control) {
-            // Recovery lasts until something sent after the loss arrives.
-            .cubic => if (recovery.is_easing) "recovery" else if (congestion.isInSlowStart()) "slow_start" else "congestion_avoidance",
+            .cubic => if (congestion.is_recovering) "recovery" else if (congestion.isInSlowStart()) "slow_start" else "congestion_avoidance",
             .bbr => |*bbr| nameOf(bbr.state),
         },
     };

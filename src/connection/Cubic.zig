@@ -25,6 +25,8 @@ rest: f64 = 0,
 threshold: ?u64 = null,
 /// Packets sent up to here belong to the loss that was answered last.
 recovery: ?Instant = null,
+/// Whether nothing sent after that loss has arrived yet (RFC 9002 §7.3.2).
+is_recovering: bool = false,
 hystart: HyStart = .{},
 curve: Curve = .{},
 
@@ -89,6 +91,7 @@ pub fn sample(cubic: *Cubic, largest: u62, next: u62, measured: Span) void {
 /// `bytes` sent at `sent` are acknowledged. `is_full` says whether the window was what held the sender back.
 pub fn acknowledged(cubic: *Cubic, now: Instant, sent: Instant, bytes: u64, smoothed: Span, is_full: bool) void {
     if (cubic.isInRecovery(sent)) return;
+    cubic.is_recovering = false;
     if (!is_full) {
         if (cubic.curve.paused == null) cubic.curve.paused = now;
         return;
@@ -129,6 +132,7 @@ fn avoid(cubic: *Cubic, now: Instant, bytes: u64, smoothed: Span) void {
 pub fn lost(cubic: *Cubic, now: Instant, sent: Instant) bool {
     if (cubic.isInRecovery(sent)) return false;
     cubic.recovery = now;
+    cubic.is_recovering = true;
     const window = cubic.inPackets(cubic.window);
     // A window that did not get back to the top it had leaves room for somebody else (§4.7).
     const top = if (window < (cubic.curve.top orelse 0)) window * (1.0 + beta) / 2.0 else window;
@@ -153,6 +157,7 @@ pub fn collapse(cubic: *Cubic) void {
     cubic.window = cubic.least();
     cubic.rest = 0;
     cubic.recovery = null;
+    cubic.is_recovering = false;
     cubic.curve = .{ .before = before };
 }
 
