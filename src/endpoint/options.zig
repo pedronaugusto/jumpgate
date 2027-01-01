@@ -105,6 +105,8 @@ pub const Tuning = struct {
     /// The largest packet that is sent, from 1200 bytes to 1472, where the path carries it and the socket has
     /// `Abilities.is_unfragmented`. Without that all stay at 1200.
     packet_ceiling: u16 = PacketSize.most,
+    /// What decides how much is in flight and how fast it goes. Each end decides for what it sends itself.
+    controller: @FieldType(Settings, "controller") = .cubic,
     /// A server's: asks its clients not to go over to another network. It is for one behind a balancer that sorts packets by
     /// their addresses and not by connection ids: such a client's would reach another server. A game loses its players then
     /// when their network changes, so it is off.
@@ -127,6 +129,7 @@ pub const Tuning = struct {
             .datagrams = tuning.datagrams,
             .max_datagram_frame_size = tuning.max_datagram_frame_size,
             .packet_ceiling = if (abilities.is_unfragmented) tuning.packet_ceiling else PacketSize.least,
+            .controller = tuning.controller,
             .marks = abilities.marks,
             .pins_peer = tuning.pins_peer,
             .goes_to_preferred = tuning.goes_to_preferred,

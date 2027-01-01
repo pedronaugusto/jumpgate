@@ -13,8 +13,11 @@ const burst_time: time.Span = .literal("1ms");
 pub const Pace = struct {
     rate: f64,
     packet: u64,
+    /// The bytes that may leave at once, where the window's controller says so. Null: a burst as above.
+    quantum: ?u64 = null,
 
     fn burst(pace: Pace) f64 {
+        if (pace.quantum) |bytes| return asFloat(bytes);
         return @max(burst_packets * asFloat(pace.packet), pace.rate * burst_time.toSeconds(f64));
     }
 };

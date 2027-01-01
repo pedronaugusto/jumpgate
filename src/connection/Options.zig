@@ -8,6 +8,7 @@ const Datagrams = @import("Datagrams.zig");
 const Lifetime = @import("Lifetime.zig");
 const Path = @import("Path.zig");
 const Handshaking = @import("Handshaking.zig");
+const Recovery = @import("Recovery.zig");
 
 /// What both roles set.
 pub const Settings = struct {
@@ -34,6 +35,8 @@ pub const Settings = struct {
     /// Only for a socket whose datagrams no system on the way may cut into pieces (IP's "don't fragment"): on another one a
     /// packet that arrives says nothing of what the path carries (RFC 9000 §14).
     packet_ceiling: u16 = 1200,
+    /// What decides how much is in flight and how fast it goes. Each end decides for what it sends itself.
+    controller: Recovery.Controller = .cubic,
     /// Whether packets go with an ECN mark, so that a router whose row is long can say so instead of dropping them. It is
     /// tried first, and given up where the path does not carry marks. Only where `Outgoing.mark` is sent and `receive` is
     /// told each datagram's; what the peer marks is reported to it in any case.

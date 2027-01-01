@@ -72,7 +72,27 @@ pub const Packet = struct {
     }
 };
 
+/// What was known of the path as a packet went, for the rate at which it delivers (draft-ietf-ccwg-bbr-07 §4.1.2.2).
+pub const Snapshot = struct {
+    /// Bytes acknowledged and lost until then.
+    delivered: u64,
+    lost: u64,
+    /// Bytes in flight, with the packet.
+    in_flight: u64,
+    /// How long before it the last ACK came, and the packet went that this one's sample is reckoned from: in 64 ns each, and
+    /// four and a half minutes at most.
+    since_delivered: u32,
+    since_first: u32,
+    /// Whether the program was what limited how fast packets go.
+    is_limited: bool,
+
+    /// Of a packet that measures nothing.
+    pub const none: Snapshot = .{ .delivered = 0, .lost = 0, .in_flight = 0, .since_delivered = 0, .since_first = 0, .is_limited = false };
+};
+
 packets: std.Deque(Packet) = .empty,
+/// One for each packet where the window is BBR's. Empty where it is CUBIC's, which asks for none.
+snapshots: std.Deque(Snapshot) = .empty,
 records: std.Deque(Record) = .empty,
 /// How many records have left.
 records_gone: u64 = 0,
@@ -83,6 +103,7 @@ const Sent = @This();
 
 pub fn deinit(sent: *Sent, gpa: Allocator) void {
     sent.packets.deinit(gpa);
+    sent.snapshots.deinit(gpa);
     sent.records.deinit(gpa);
     sent.* = undefined;
 }
@@ -91,6 +112,21 @@ pub fn deinit(sent: *Sent, gpa: Allocator) void {
 pub fn reserve(sent: *Sent, gpa: Allocator) Allocator.Error!void {
     try sent.packets.ensureUnusedCapacity(gpa, 1);
     try sent.records.ensureUnusedCapacity(gpa, max_records);
+}
+
+/// Makes room for one snapshot.
+pub fn reserveSnapshot(sent: *Sent, gpa: Allocator) Allocator.Error!void {
+    try sent.snapshots.ensureUnusedCapacity(gpa, 1);
+}
+
+/// Keeps what was known as the packet went that was added last: of each, or of none. Room was reserved.
+pub fn keep(sent: *Sent, snapshot: Snapshot) void {
+    sent.snapshots.pushBackAssumeCapacity(snapshot);
+}
+
+/// What was known as a packet went, by its place.
+pub fn snapshotAt(sent: *const Sent, index: usize) *const Snapshot {
+    return sent.snapshots.atPtr(index);
 }
 
 /// Adds a packet that left. Room was reserved, and its number is above all before it.
@@ -167,5 +203,6 @@ pub fn settle(sent: *Sent) void {
         for (0..packet.record_count) |_| _ = sent.records.popFront();
         sent.records_gone += packet.record_count;
         _ = sent.packets.popFront();
+        _ = sent.snapshots.popFront();
     }
 }

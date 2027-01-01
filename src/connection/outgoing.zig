@@ -35,7 +35,10 @@ pub fn send(state: *State, buffer: []u8) ?Outgoing {
         };
         if (first) |outgoing| return outgoing;
     }
-    if (state.isHeld()) return null;
+    if (state.isHeld()) {
+        noteLimit(state);
+        return null;
+    }
     // To an address nobody has proven no more goes than may: small datagrams, that is, until it is.
     const space = buffer[0..@intCast(@min(state.datagramSize(), state.path.budget()))]; // safe: at most a packet
     var plan: Plan = .{};
@@ -47,9 +50,22 @@ pub fn send(state: *State, buffer: []u8) ?Outgoing {
         .closing => sayFarewell(state, space),
         .draining, .over => 0,
     };
-    if (len == 0) return null;
+    if (len == 0) {
+        noteLimit(state);
+        return null;
+    }
     state.path.spend(len);
     return .{ .to = state.path.address, .via = state.path.way.number, .bytes = space[0..len], .mark = plan.mark };
+}
+
+/// Has the window's controller know where neither the window nor the pacer is what holds packets back, but that there is
+/// nothing to send, or an address that is not proven.
+fn noteLimit(state: *State) void {
+    if (state.recovery.control == .cubic or state.lifetime.phase != .alive) return;
+    if (!state.isHeld()) for (std.enums.values(Space)) |space| {
+        if (state.keyring.canWrite(space) and hasMore(state, space)) return;
+    };
+    state.recovery.limit();
 }
 
 fn tryPathOrSize(state: *State, buffer: []u8) Fault.Error!?Outgoing {

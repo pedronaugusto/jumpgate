@@ -215,6 +215,7 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
     if (preferred) |*other| state.local_ids.addInHandshake(&other.told.connection_id, &other.told.reset_token);
     state.lifetime.kept_for = settings.keep_alive_for;
     state.recovery = .init(now, state.random.exposeMut().random());
+    state.recovery.choose(now, settings.controller);
     if (settings.marks) state.recovery.marks.phase = .testing;
     const versions: Handshaking.Versions = switch (options.*) {
         .client => |*client| .{

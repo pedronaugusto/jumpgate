@@ -712,7 +712,7 @@ pub fn readReports(connection: *Connection, into: []Datagrams.Report) usize {
 
 /// How fast it goes now, for an application that chooses how much it sends.
 pub const Sending = struct {
-    /// Bytes a second the window allows.
+    /// Bytes a second the window allows. With BBR, those the path was found to deliver.
     rate: f64,
     /// The round trip: smoothed, the newest, and the least there was.
     smoothed: Span,

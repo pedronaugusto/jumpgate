@@ -24,6 +24,8 @@ pub const Instant = time.Instant;
 pub const Span = time.Span;
 
 pub const Urgency = @import("connection/Urgency.zig").Urgency;
+/// What decides how much a connection has in flight and how fast it sends.
+pub const Controller = @import("connection/Recovery.zig").Controller;
 
 const datagrams = @import("connection/Datagrams.zig");
 /// How a datagram is to go.

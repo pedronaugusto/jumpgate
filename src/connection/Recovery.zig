@@ -10,6 +10,7 @@ const aegis = @import("aegis");
 const wire = @import("../wire.zig");
 const time = @import("time.zig");
 const Rtt = @import("Rtt.zig");
+const Bbr = @import("Bbr.zig");
 const Cubic = @import("Cubic.zig");
 const Marks = @import("Marks.zig");
 const Missing = @import("Missing.zig");
@@ -54,6 +55,15 @@ pub const Situation = struct {
     spare: u64,
 };
 
+/// What decides how much is in flight and how fast it goes.
+pub const Controller = enum {
+    /// The window grows until packets are lost, or round trips become longer while it doubles (RFC 9438 and RFC 9406).
+    cubic,
+    /// Both follow from how fast the path delivers and from its shortest round trip (BBRv3, draft-ietf-ccwg-bbr-07). The row
+    /// before a slow line stays short, and a few losses by chance cost no speed.
+    bbr,
+};
+
 /// How many packets with an ACK alone are remembered: a few round trips' worth of small traffic.
 const alone_kept = 16;
 const Alone = struct { number: u62, at: Instant };
@@ -90,7 +100,9 @@ pub const Space = struct {
 
 spaces: Spaces = .initFill(.{}),
 rtt: Rtt = .{},
+/// The window. Where BBR decides about it, this has what it came to.
 congestion: Cubic,
+control: union(Controller) { cubic, bbr: Bbr } = .cubic,
 /// 1-RTT packets called lost that may have come after all, and how long one is waited for on this path.
 missing: Missing = .{},
 pacer: Pacer = .{},
@@ -122,6 +134,26 @@ pub fn init(now: Instant, random: std.Random) Recovery {
     var recovery: Recovery = .{ .congestion = .init(PacketSize.least), .since = now };
     recovery.spaces.getPtr(.application).skip_at = 1 + random.uintLessThan(u32, recovery.stride);
     return recovery;
+}
+
+/// The window is `controller`'s from here on. Nothing went yet.
+pub fn choose(recovery: *Recovery, now: Instant, controller: Controller) void {
+    recovery.control = switch (controller) {
+        .cubic => .cubic,
+        .bbr => .{ .bbr = .init(now, recovery.congestion.packet, null) },
+    };
+    recovery.follow();
+}
+
+/// Takes over what BBR came to.
+fn follow(recovery: *Recovery) void {
+    switch (recovery.control) {
+        .cubic => {},
+        .bbr => |*bbr| {
+            recovery.congestion.window = bbr.window;
+            recovery.congestion.recovery = if (bbr.is_recovering) bbr.recovery else null;
+        },
+    }
 }
 
 pub fn deinit(recovery: *Recovery, gpa: Allocator) void {
@@ -160,7 +192,9 @@ pub fn largestAcknowledged(recovery: *const Recovery, name: SpaceName) ?wire.Pac
 
 /// Makes room to take note of one packet, before it is built.
 pub fn reserve(recovery: *Recovery, gpa: Allocator, name: SpaceName) Allocator.Error!void {
-    return recovery.spaces.getPtr(name).sent.reserve(gpa);
+    const packets = &recovery.spaces.getPtr(name).sent;
+    try packets.reserve(gpa);
+    if (recovery.control == .bbr) try packets.reserveSnapshot(gpa);
 }
 
 /// What there is to know of a packet that leaves.
@@ -204,6 +238,13 @@ pub fn sent(recovery: *Recovery, now: Instant, name: SpaceName, departure: Depar
         .is_beyond = is_beyond,
         .is_marked = departure.is_marked,
     }, departure.records);
+    switch (recovery.control) {
+        .cubic => {},
+        .bbr => |*bbr| {
+            space.sent.keep(if (recovery.is_aside) .none else bbr.sent(now, size, recovery.in_flight, random));
+            recovery.follow();
+        },
+    }
     if (departure.is_marked) recovery.marks.sent(now, recovery.rtt.probeTimeout());
     if (!recovery.is_aside) {
         recovery.in_flight += size;
@@ -242,8 +283,13 @@ pub fn acknowledge(recovery: *Recovery, gpa: Allocator, now: Instant, name: Spac
             };
             recovery.land(space, packet, .acknowledged);
             if (!packet.isElsewhere()) {
-                recovery.congestion.acknowledged(now, packet.at, packet.size, recovery.rtt.smoothed, is_full);
-                recovery.ease(packet.size);
+                switch (recovery.control) {
+                    .cubic => {
+                        recovery.congestion.acknowledged(now, packet.at, packet.size, recovery.rtt.smoothed, is_full);
+                        recovery.ease(packet.size);
+                    },
+                    .bbr => |*bbr| bbr.acknowledged(now, packet, space.sent.snapshotAt(packets.place - 1)),
+                }
                 if (recovery.size.acknowledged(now, packet.number, packet.size)) recovery.resize();
                 if (packet.is_marked) {
                     marked += 1;
@@ -260,18 +306,30 @@ pub fn acknowledge(recovery: *Recovery, gpa: Allocator, now: Instant, name: Spac
     const last = newest orelse return;
     // The largest may have held an ACK alone, which is in nobody's flight (§5.1).
     const sent_at = if (last.number != largest) takeAlone(space, largest) else if (last.isElsewhere()) null else last.at;
+    var trip: ?Span = null;
     if (is_eliciting) if (sent_at) |from| {
         const measured = time.between(from, now);
         recovery.rtt.sample(now, measured, held);
-        recovery.congestion.sample(largest, space.next, measured);
+        if (recovery.control == .cubic) recovery.congestion.sample(largest, space.next, measured);
+        trip = measured;
     };
     if (is_congested and !last.isElsewhere()) {
-        _ = recovery.cut(now, last.at);
+        switch (recovery.control) {
+            .cubic => _ = recovery.cut(now, last.at),
+            .bbr => |*bbr| bbr.marked(now, last.at, space.sent.snapshotAt(space.sent.find(last.number))),
+        }
         recovery.missing.keepCut();
     }
     if (situation.is_validated) recovery.backoff = 0;
     recovery.since = now;
     try recovery.findLost(gpa, now, name, situation, owner);
+    switch (recovery.control) {
+        .cubic => {},
+        .bbr => |*bbr| {
+            bbr.update(.{ .now = now, .in_flight = recovery.in_flight, .trip = trip, .is_full = is_full });
+            return recovery.follow();
+        },
+    }
     // The window has as much room by itself.
     if (recovery.congestion.window -| recovery.in_flight >= recovery.relief) {
         recovery.relief = 0;
@@ -293,6 +351,7 @@ fn takeBack(recovery: *Recovery, now: Instant, frame: *const wire.ack.Ack) u32 {
         const index = missing.find(range.smallest.int());
         while (index < missing.packets.len and missing.packets.at(index).number <= range.largest.int()) {
             const packet = missing.takeOut(now, index, reached, &recovery.rtt);
+            recovery.takeIn(now, packet.size);
             // The path was not dead.
             space.row = null;
             if (packet.is_telling) recovery.loss = @max(0, recovery.loss - loss_weight);
@@ -303,7 +362,7 @@ fn takeBack(recovery: *Recovery, now: Instant, frame: *const wire.ack.Ack) u32 {
             }
         }
     }
-    missing.restore(&recovery.congestion);
+    recovery.restore();
     return marked;
 }
 
@@ -316,11 +375,35 @@ fn takeBackOfHandshake(recovery: *Recovery, now: Instant, name: SpaceName, frame
         const packet = &lost.packet;
         if (lost.space != name or packet.is_back or !isNamed(frame, packet.number)) continue;
         missing.takeBack(now, packet, reached, &recovery.rtt);
+        recovery.takeIn(now, packet.size);
         space.row = null;
         if (packet.is_telling) recovery.loss = @max(0, recovery.loss - loss_weight);
     }
-    missing.restore(&recovery.congestion);
+    recovery.restore();
     return 0;
+}
+
+/// Bytes called lost were delivered after all.
+fn takeIn(recovery: *Recovery, now: Instant, bytes: u64) void {
+    switch (recovery.control) {
+        .cubic => {},
+        .bbr => |*bbr| bbr.returned(now, bytes),
+    }
+}
+
+/// The window gets back what the last loss took, where that was none. Of a loss of the handshake's that nobody can judge any
+/// more BBR takes nothing back: a few packets end no Startup.
+fn restore(recovery: *Recovery) void {
+    const missing = &recovery.missing;
+    switch (recovery.control) {
+        .cubic => missing.restore(&recovery.congestion),
+        .bbr => |*bbr| {
+            if (missing.open > 0 or missing.before == null) return;
+            if (!missing.is_unsure) bbr.takeBack();
+            missing.keepCut();
+            recovery.follow();
+        },
+    }
 }
 
 fn isNamed(frame: *const wire.ack.Ack, wanted: u62) bool {
@@ -335,6 +418,13 @@ fn isNamed(frame: *const wire.ack.Ack, wanted: u62) bool {
 fn resize(recovery: *Recovery) void {
     recovery.congestion.resize(recovery.size.proven);
     recovery.missing.resize(recovery.size.proven);
+    switch (recovery.control) {
+        .cubic => {},
+        .bbr => |*bbr| {
+            bbr.resize(recovery.size.proven);
+            recovery.follow();
+        },
+    }
 }
 
 /// A row on the way is full: a packet that went `at` was lost, or came with a mark that says so. Returns whether that is
@@ -367,6 +457,8 @@ fn ease(recovery: *Recovery, bytes: u32) void {
 /// What streams leave to datagrams counts as used.
 fn isFull(recovery: *const Recovery, spare: u64) bool {
     const window = recovery.congestion.window;
+    // BBR asks whether there was no room for one more.
+    if (recovery.control == .bbr) return recovery.in_flight + spare + recovery.congestion.packet > window;
     if (recovery.congestion.isInSlowStart()) return recovery.in_flight + spare > window / 2;
     return recovery.in_flight + spare + 3 * recovery.congestion.packet >= window;
 }
@@ -397,6 +489,8 @@ fn land(recovery: *Recovery, space: *Space, packet: *Sent.Packet, fate: Sent.Fat
 const Losses = struct {
     newest: ?Instant = null,
     first: ?u62 = null,
+    /// Whether BBR's recovery begins with one.
+    is_news: bool = false,
     /// Whether packets are smaller from here on, and whether the path was dead.
     has_fallen: bool = false,
     is_persistent: bool = false,
@@ -438,17 +532,22 @@ fn findLost(recovery: *Recovery, gpa: Allocator, now: Instant, name: SpaceName, 
     space.sent.settle();
     if (losses.newest) |at| {
         const before = recovery.congestion;
-        if (recovery.cut(now, at)) recovery.missing.begin(&before, name, losses.first orelse aegis.assert.never("the newest is one of them"));
+        const is_news = if (recovery.control == .cubic) recovery.cut(now, at) else losses.is_news;
+        if (is_news) recovery.missing.begin(&before, name, losses.first orelse aegis.assert.never("the newest is one of them"));
     }
     if (losses.has_fallen) recovery.resize();
     if (losses.is_persistent) {
         recovery.missing.keepCut();
-        recovery.congestion.collapse();
+        switch (recovery.control) {
+            .cubic => recovery.congestion.collapse(),
+            .bbr => |*bbr| bbr.collapse(now),
+        }
         recovery.rtt.forgetLeast();
         space.row = null;
         // The path is new: nothing is known of what it takes.
         recovery.is_easing = false;
     }
+    recovery.follow();
 }
 
 /// A packet is lost. `lasting` is how long a row of them lasts on a dead path.
@@ -460,7 +559,15 @@ fn lose(recovery: *Recovery, gpa: Allocator, now: Instant, name: SpaceName, pack
     // One that went another way says nothing of this one, and one that may have been too large nothing of how full it is.
     // What they held goes again.
     const is_telling = !packet.isElsewhere() and !packet.is_beyond;
-    if (is_telling) losses.newest = packet.at;
+    if (is_telling) {
+        losses.newest = packet.at;
+        switch (recovery.control) {
+            .cubic => {},
+            .bbr => |*bbr| if (bbr.lose(now, packet, space.sent.snapshotAt(space.sent.find(packet.number)))) {
+                losses.is_news = true;
+            },
+        }
+    }
     if (!packet.isElsewhere()) {
         losses.first = losses.first orelse packet.number;
         const missed: Missing.Packet = .{
@@ -610,7 +717,7 @@ pub fn discard(recovery: *Recovery, gpa: Allocator, now: Instant, name: SpaceNam
     space.sent.deinit(gpa);
     if (name != .application) {
         recovery.missing.close(name);
-        recovery.missing.restore(&recovery.congestion);
+        recovery.restore();
     }
     const next = space.next;
     const acknowledged = space.acknowledged;
@@ -666,6 +773,10 @@ pub fn reroute(recovery: *Recovery, now: Instant, trip: ?Span, has_marks: bool) 
     recovery.is_aside = false;
     recovery.rtt = .guess(trip);
     recovery.congestion = .init(PacketSize.least);
+    switch (recovery.control) {
+        .cubic => {},
+        .bbr => |*bbr| bbr.* = .init(now, PacketSize.least, trip),
+    }
     recovery.missing.restart();
     recovery.size.restart(recovery.spaces.getPtrConst(.application).next);
     recovery.marks.phase = if (has_marks) .testing else .off;
@@ -676,6 +787,7 @@ pub fn reroute(recovery: *Recovery, now: Instant, trip: ?Span, has_marks: bool) 
     recovery.is_easing = false;
     recovery.backoff = 0;
     recovery.since = now;
+    recovery.follow();
     for (&recovery.spaces.values) |*space| {
         // What is in flight, once for each way the peer is proven at.
         var packets = space.sent.walk(0);
@@ -685,15 +797,31 @@ pub fn reroute(recovery: *Recovery, now: Instant, trip: ?Span, has_marks: bool) 
     }
 }
 
-/// How fast packets go: a little more than a window for each round trip, twice that while the window doubles.
+/// Nothing waits to be sent: what the next ACKs measure is how fast the program is, where the window had room for more.
+pub fn limit(recovery: *Recovery) void {
+    switch (recovery.control) {
+        .cubic => {},
+        .bbr => |*bbr| if (!recovery.is_aside and recovery.in_flight < bbr.window) bbr.limit(recovery.in_flight),
+    }
+}
+
+/// How fast packets go: with CUBIC a little more than a window for each round trip, and twice that while the window doubles.
 fn pace(recovery: *const Recovery) Pacer.Pace {
+    switch (recovery.control) {
+        .cubic => {},
+        // A float holds each rate below 2^53 to the byte.
+        .bbr => |*bbr| return .{ .rate = @floatFromInt(bbr.pace), .packet = bbr.packet, .quantum = bbr.quantum },
+    }
     const gain: f64 = if (recovery.congestion.isInSlowStart()) 2 else 1.25;
     return .{ .rate = gain * recovery.rate(), .packet = recovery.congestion.packet };
 }
 
-/// A window for each round trip, in bytes a second.
+/// Bytes a second: a window for each round trip, and with BBR what the path was found to deliver.
 pub fn rate(recovery: *const Recovery) f64 {
-    return time.rate(@floatFromInt(recovery.congestion.window), recovery.rtt.smoothed);
+    return switch (recovery.control) {
+        .cubic => time.rate(@floatFromInt(recovery.congestion.window), recovery.rtt.smoothed),
+        .bbr => |*bbr| @floatFromInt(bbr.rate()),
+    };
 }
 
 /// Why a packet has to wait.
@@ -704,20 +832,30 @@ fn free(recovery: *const Recovery) u64 {
     return @max(recovery.congestion.window -| recovery.in_flight, recovery.relief);
 }
 
+/// The bytes that need not wait for the pacer.
+fn unpaced(recovery: *const Recovery) u64 {
+    return switch (recovery.control) {
+        .cubic => 0,
+        .bbr => |*bbr| bbr.unpaced(recovery.in_flight),
+    };
+}
+
 /// How many bytes may go now.
 pub fn allowance(recovery: *const Recovery, now: Instant) u64 {
     if (recovery.is_aside) return std.math.maxInt(u64);
-    return @min(recovery.free(), recovery.pacer.holds(now, recovery.pace()));
+    return @min(recovery.free(), @max(recovery.pacer.holds(now, recovery.pace()), recovery.unpaced()));
 }
 
 /// Whether `size` bytes may go now and leave `spare` bytes for others.
 pub fn permit(recovery: *const Recovery, now: Instant, size: u64, spare: u64) Permit {
     if (recovery.is_aside) return .granted;
     if (size + spare > recovery.free()) return .window;
+    if (size + spare <= recovery.unpaced()) return .granted;
     return if (recovery.pacer.has(now, size + spare, recovery.pace())) .granted else .pacer;
 }
 
 /// When the pacer lets `size` bytes go.
 pub fn pacedAt(recovery: *const Recovery, now: Instant, size: u64, spare: u64) Instant {
+    if (size + spare <= recovery.unpaced()) return now;
     return recovery.pacer.readyAt(now, size + spare, recovery.pace());
 }
