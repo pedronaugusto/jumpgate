@@ -34,7 +34,8 @@ const Closed = error{
     /// stream. This one is over, and only to be let go.
     EarlyRejected,
 };
-/// This end ended the stream itself: `finish` or `reset` for what it sends, `stop` for what it reads, `deinit` for both.
+/// This end ended the stream itself: `finish`, `reset` or `resetAt` for what it sends, `stop` for what it reads, `deinit`
+/// for both.
 const Over = error{StreamEnded};
 /// The peer does not want what is sent; `fate` gives its code. Or this end ended the stream itself.
 const Ended = Over || error{Stopped};
@@ -42,21 +43,32 @@ const Ended = Over || error{Stopped};
 const Way = error{WrongDirection};
 
 pub const ReadError = Io.Cancelable || TakeError || error{
-    /// The peer gave the stream up. `fate` gives its code.
+    /// The peer gave the stream up. `fate` gives its code. Where it still delivered the beginning, that was read before.
     Reset,
 };
 pub const WriteError = Io.Cancelable || TryWriteError;
 pub const TakeError = Closed || Way || Over;
 pub const TryWriteError = Closed || Way || Ended || std.mem.Allocator.Error;
+pub const ResetAtError = Closed || Way || Ended || error{
+    /// The peer did not say that it takes such a reset. Nothing was sent, and the stream is as it was: `reset` still can
+    /// give it up.
+    ResetAtUnsupported,
+    /// More is promised than was written.
+    SizeNotWritten,
+    /// More is promised than by the reset before.
+    SizeRaised,
+};
 /// What comes after bytes that are written: more, or nothing, so that they are the stream's last.
 pub const After = Streams.After;
 /// What there was to read: so many bytes, nothing now, the end, or the code the peer gave the stream up with.
 pub const Taken = Streams.Copied;
 /// How a stream stands, each way.
 pub const Fate = Machine.Fate;
+/// How much of a stream is delivered though it is reset: all that was `written` so far, or so many `bytes`.
+pub const Reliable = Machine.Reliable;
 
-/// The program is done with the stream. What was finished still goes; what was not is reset, and what was not read is
-/// refused, both with code 0.
+/// The program is done with the stream. What was finished still goes, and so does what `resetAt` promised; what was not is
+/// reset, and what was not read is refused, both with code 0.
 pub fn deinit(stream: Stream, io: Io) void {
     stream.deinitWith(io, 0);
 }
@@ -175,6 +187,8 @@ fn copy(stream: Stream, guard: *Link.Guarded.Guard, io: Io, into: []u8, credit_f
         else => |other| return other,
     };
     guard.value().noteListed(io);
+    // A reset that left the stream its beginning holds from where that was read, and no datagram tells the others of it.
+    if (taken == .data and (try stream.fateOf(guard)).receiving == .reset) guard.value().hear(io);
     // What came before the connection closed was given first.
     if (taken == .empty and guard.value().ending != null) return error.ConnectionClosed;
     return taken;
@@ -290,7 +304,8 @@ pub fn credit(stream: Stream, io: Io) (Closed || Way)!usize {
 }
 
 /// How many bytes written the peer has not acknowledged yet, those that wait here with them: 0 once its transport has all,
-/// and where the stream was reset, rejected or let go, or has no direction to send in.
+/// and where the stream was reset, rejected or let go, or has no direction to send in. After `resetAt` those count that it
+/// promised.
 ///
 /// It gets smaller as long as anything of the stream arrives, so it tells a slow network from a peer that is gone. `tryWrite`
 /// does not: it takes more only once the peer has read, and said so.
@@ -316,13 +331,35 @@ pub fn finish(stream: Stream, io: Io) (Closed || Way || Ended)!void {
     stream.wake(io);
 }
 
-/// Gives up sending, and tells the peer with this code. What it does not have yet it may never get.
+/// Gives up sending, and tells the peer with this code. What it does not have yet it may never get. After `resetAt` it takes
+/// back what that promised, and the code stays the one that was given first.
 pub fn reset(stream: Stream, io: Io, code: u62) (Closed || Way || Ended)!void {
     {
         var guard = stream.link.core.acquireUncancelable(io);
         defer guard.deinit(io);
         const machine = try stream.machineFor(&guard);
         machine.resetStream(stream.id, code) catch |err| return stream.explainEnd(&guard, err);
+        guard.value().wakeAll(io, .{ .writable = stream.id });
+        guard.value().wakeChanged(io, stream.id);
+    }
+    stream.wake(io);
+}
+
+/// Gives up sending, but for the beginning of the stream: the peer gets that, and reads it before the code. `.written`
+/// promises all that was written so far, such as a header that says whose stream it is. It returns at once, and the promise
+/// holds after `deinit` too; `held` is 0 once the peer has it.
+///
+/// Called again it can promise less and never more, and the code stays the one that was given first. `ResetAtUnsupported`
+/// where the peer did not say that it takes such a reset, as it does with `StreamLimits.reset_at`: nothing was sent then.
+pub fn resetAt(stream: Stream, io: Io, code: u62, reliable: Reliable) ResetAtError!void {
+    {
+        var guard = stream.link.core.acquireUncancelable(io);
+        defer guard.deinit(io);
+        const machine = try stream.machineFor(&guard);
+        machine.resetStreamAt(stream.id, code, reliable) catch |err| switch (err) {
+            error.ResetAtUnsupported, error.SizeNotWritten, error.SizeRaised => |refused| return refused,
+            else => |other| return stream.explainEnd(&guard, other),
+        };
         guard.value().wakeAll(io, .{ .writable = stream.id });
         guard.value().wakeChanged(io, stream.id);
     }

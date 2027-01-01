@@ -427,6 +427,7 @@ Over a socket, `jumpgate.Endpoint`, `Connection` and `Stream`:
 | `connection.confirmed(io)`, `early(io)` | Waits until both ends know that the handshake is done; how early data stands |
 | `connection.isAddressProven(io)` | Whether the client is where its packets say. Not before the handshake is done, unless it brought a token |
 | `stream.read`, `write`, `finish`, `reset`, `stop`, `delivered`, `reader`, `writer` | Its bytes, and its end |
+| `stream.resetAt(io, code, reliable)` | `reset`, but the beginning still reaches the peer's reader: all that was `.written`, or so many `.bytes` |
 | `stream.fate(io)` | How it stands each way, without waiting and after the connection's end too: `sending` is `open`, `ended`, `delivered`, `stopped` or `given_up`, `receiving` is `open`, `whole`, `reset` or `given_up`, with the peer's code |
 | `stream.deinit(io)`, `deinitWith(io, code)`, `connection.deinit(io)`, `deinitWith(io, code, words)` | Lets go of it, and gives up what was not ended: with code 0, or the program's own |
 | `connection.tryOpen`, `openable`, `tryAccept`, `stream.tryRead`, `tryWrite` | The same without waiting, and how many streams the peer allows |
@@ -503,7 +504,7 @@ An error of `Packets` drops a packet. An error of `Frames` or `Parameters` close
   stream's memory reaches from what is read next to the last byte that came, up to a power of two.
 - **A reset that still delivers the beginning of a stream has to be offered by the end that gets it**, with
   `StreamLimits.reset_at`, which is off: the standard is a draft, and the numbers in it can move. Without the offer
-  `resetStreamAt` fails with `ResetAtUnsupported`, sends nothing and leaves the stream as it was.
+  `resetAt` fails with `ResetAtUnsupported`, sends nothing and leaves the stream as it was.
 - **Packets stay at 1200 bytes and go without ECN unless `Options.is_full_speed` is set**: larger ones may only be tried
   where no system cuts a datagram into pieces, marks have to be asked for, and std has no option for either. With it the
   endpoint asks the system itself, which is right wherever the `Io`'s sockets are the system's own, and `abilities` says what

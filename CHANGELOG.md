@@ -37,8 +37,9 @@ follow [Semantic Versioning](https://semver.org/).
 - `endpoint.Accept.tickets_v2`: the ring for sessions of version 2, which are kept apart from those of version 1.
 - `wire.Parameters.version_information`, `wire.SpokenVersion`, and a `version` in the headers `wire.packet` reads and writes.
 - A reset that still delivers the beginning of a stream (draft-ietf-quic-reliable-stream-reset-11):
-  `connection.Connection.resetStreamAt`, for what was `.written` so far or so many `.bytes`. The
-  end that gets it offers it with `StreamLimits.reset_at`; without that the call fails with `ResetAtUnsupported`.
+  `connection.Connection.resetStreamAt` and the endpoint's `Stream.resetAt`, for what was `.written` so far or so many
+  `.bytes`. The end that gets it offers it with `StreamLimits.reset_at`; without that the call fails with
+  `ResetAtUnsupported`.
 - `wire.Parameters.reset_stream_at`, the frame `wire.Frame.reset_stream_at`, and `takes_reset_stream_at` in the rules of
   `wire.Frames`.
 

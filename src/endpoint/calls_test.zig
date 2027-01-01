@@ -988,6 +988,101 @@ fn expectOnce(io: Io, world: *World, endpoint: Endpoint, forwarder: *Forwarder, 
     try expect.equalSlices(u62, &.{ 600, 600 }, &creditOf(&ends));
 }
 
+test "what was written before a reset with a promise is read before its code, over a network that loses and damages packets" {
+    for (1..5) |seed| try play(.{ .seed = seed, .weather = .{ .lost = 10, .damaged = 5 } }, struct {
+        fn body(io: Io, world: *World, endpoint: Endpoint, forwarder: *Forwarder) anyerror!void {
+            var ends: Ends = undefined;
+            try ends.init(io, world, endpoint, forwarder, .{ .streams = .{ .reset_at = true } });
+            defer ends.deinit(io);
+            const server_io = ends.server_io;
+            var bytes: [20_000]u8 = undefined;
+            for (&bytes, 0..) |*byte, i| byte.* = @truncate(i *% 31); // safe: any byte does
+            {
+                const out = try ends.here.open(io, .{ .direction = .unidirectional });
+                // The promise holds though the program is done with the stream.
+                defer out.deinit(io);
+                try out.write(io, &bytes);
+                try out.resetAt(io, 77, .written);
+                try expect.failure(error.StreamEnded, out.write(io, "more"));
+            }
+            const in = try ends.there.accept(server_io, .unidirectional);
+            defer in.deinit(server_io);
+            var got: [bytes.len + 1]u8 = undefined;
+            var many: usize = 0;
+            while (true) {
+                many += in.read(server_io, got[many..]) catch |err| switch (err) {
+                    error.Reset => break,
+                    else => |other| return other,
+                };
+            }
+            try expect.equalSlices(u8, &bytes, got[0..many]);
+            try expect.equal(Stream.Fate{ .sending = .none, .receiving = .{ .reset = 77 } }, in.fate(server_io));
+        }
+    }.body);
+}
+
+test "a reset with a promise the stream or the peer does not bear is refused by name, and the stream goes on" {
+    for ([_]bool{ false, true }) |is_offered| {
+        const body = struct {
+            fn run(io: Io, world: *World, endpoint: Endpoint, forwarder: *Forwarder, tuning: options_of.Tuning) anyerror!void {
+                var ends: Ends = undefined;
+                try ends.init(io, world, endpoint, forwarder, tuning);
+                defer ends.deinit(io);
+                const out = try ends.here.open(io, .{ .direction = .unidirectional });
+                defer out.deinit(io);
+                try out.write(io, "whole");
+                const refusal: anyerror = if (tuning.streams.reset_at) error.SizeNotWritten else error.ResetAtUnsupported;
+                try expect.failure(refusal, out.resetAt(io, 77, .{ .bytes = 6 }));
+                try expect.equal(Stream.Fate{ .sending = .open, .receiving = .none }, out.fate(io));
+                try out.finish(io);
+                const in = try ends.there.accept(ends.server_io, .unidirectional);
+                defer in.deinit(ends.server_io);
+                var got: [8]u8 = undefined;
+                try expect.equal(@as(usize, 5), try in.read(ends.server_io, &got));
+                try expect.equal(@as(usize, 0), try in.read(ends.server_io, &got));
+            }
+
+            fn offered(io: Io, world: *World, endpoint: Endpoint, forwarder: *Forwarder) anyerror!void {
+                return run(io, world, endpoint, forwarder, .{ .streams = .{ .reset_at = true } });
+            }
+
+            fn plain(io: Io, world: *World, endpoint: Endpoint, forwarder: *Forwarder) anyerror!void {
+                return run(io, world, endpoint, forwarder, .{});
+            }
+        };
+        if (is_offered) try play(.{}, body.offered) else try play(.{}, body.plain);
+    }
+}
+
+test "whoever waits for news of a stream hears of its reset once another has read what was promised" {
+    try play(.{}, struct {
+        fn body(io: Io, world: *World, endpoint: Endpoint, forwarder: *Forwarder) anyerror!void {
+            var ends: Ends = undefined;
+            try ends.init(io, world, endpoint, forwarder, .{ .streams = .{ .reset_at = true } });
+            defer ends.deinit(io);
+            const server_io = ends.server_io;
+            const out = try ends.here.open(io, .{ .direction = .unidirectional });
+            defer out.deinit(io);
+            try out.write(io, "header");
+            try out.resetAt(io, 77, .written);
+            const in = try ends.there.accept(server_io, .unidirectional);
+            defer in.deinit(server_io);
+            try io.sleep(.fromMilliseconds(200), .awake);
+            const seen = in.fate(server_io);
+            try expect.equal(Stream.Fate{ .sending = .none, .receiving = .open }, seen);
+            const news = [_]Connection.Wanted{in.changedSince(seen)};
+            try expect.failure(error.Timeout, ends.there.wait(server_io, &news, within("100ms")));
+            var waiting = try server_io.concurrent(waitFor, .{ server_io, ends.there, &news });
+            defer if (waiting.cancel(server_io)) |which| std.log.debug("{d} held", .{which}) else |err| std.log.debug("the wait ended: {t}", .{err});
+            try io.sleep(.fromMilliseconds(10), .awake);
+            var got: [8]u8 = undefined;
+            try expect.equal(@as(usize, 6), try in.read(server_io, &got));
+            try expect.equal(@as(usize, 0), try waiting.await(server_io));
+            try expect.equal(Stream.Fate{ .sending = .none, .receiving = .{ .reset = 77 } }, in.fate(server_io));
+        }
+    }.body);
+}
+
 test "what was taken is given back once, though its stream is stopped or reset before the program does" {
     try play(.{}, struct {
         fn body(io: Io, world: *World, endpoint: Endpoint, forwarder: *Forwarder) anyerror!void {
