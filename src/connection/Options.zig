@@ -16,6 +16,9 @@ pub const Settings = struct {
     seed: [32]u8,
     /// The calendar's time at the moment the connection is made: certificates are checked against it.
     wall: std.Io.Timestamp,
+    /// The versions this end speaks, the one it likes best first. A client begins in the first, and a server goes over to the
+    /// first that its client has too, within the handshake (RFC 9368 §2.3).
+    versions: wire.VersionOrder = .default,
     /// After so long without a word from the peer the connection is over. Null for no limit of this end's.
     idle: ?time.Span = .literal("30s"),
     /// Sends something when nothing came or went for so long, so that the connection is not idle. Below half of the idle
@@ -51,7 +54,8 @@ pub const Settings = struct {
 };
 
 pub const Client = struct {
-    /// Who the server is to be, and the protocols offered. `parameters` stays empty.
+    /// Who the server is to be, and the protocols offered. `parameters` stays empty. Sessions are kept for each version
+    /// apart, in the same cache.
     tls: cloak.tls.quic.Handshake.Options,
     /// Whether data may go before the handshake is done, under a session `tls.resumption` has of an earlier connection that
     /// said so too: the event `early` says when. Each stream needs the word again, by `openEarly`. What goes so may be sent
@@ -64,14 +68,24 @@ pub const Client = struct {
     destination: wire.ConnectionId,
     /// The id this end is sent to by. It may have no bytes where the address is enough to find the connection.
     local_id: wire.ConnectionId,
-    /// What an earlier connection to this server gave for this one, by `Connection.newToken`: each is for one connection.
-    /// Empty where there is none. At most 512 bytes, copied.
+    /// What an earlier connection to this server gave for this one, by `Connection.newToken`: each is for one connection,
+    /// that begins in the version the earlier one had at its end (`Connection.version`). Empty where there is none. At most
+    /// 512 bytes, copied.
     token: []const u8 = "",
+    /// The version to begin in where an attempt before this one ended with `Ending.other_version`, which names it. The
+    /// server is then held to it: it has to say itself which versions it speaks, and where this end would have taken
+    /// another of those the handshake fails (RFC 9368 §4). Null for a first attempt, in the first of `settings.versions`.
+    after_negotiation: ?wire.SpokenVersion = null,
 };
 
 pub const Server = struct {
-    /// Whom the server is, and the protocols it takes. `parameters` stays empty.
+    /// Whom the server is, and the protocols it takes. `parameters` stays empty. `tickets` are for connections that begin in
+    /// version 1.
     tls: cloak.tls.quic.Handshake.ServerOptions,
+    /// The same for version 2: other keys, as a ticket is good for its own version alone (RFC 9369 §5). Null: a client that
+    /// begins in version 2 is given none, and no early data is taken of it. One whose version changes in the handshake is
+    /// given none either.
+    tickets_v2: ?*Handshaking.TicketKeys = null,
     /// By what the server takes data that comes before the handshake is done. Null: it takes none. Where the address is not
     /// validated it takes some only with `EarlyData.takes_unproven`.
     early: ?EarlyData = null,
@@ -80,6 +94,8 @@ pub const Server = struct {
     address: std.Io.net.IpAddress,
     /// The id the client sent its very first packet to.
     original_destination: wire.ConnectionId,
+    /// The version that packet was in.
+    version: wire.SpokenVersion,
     /// The source id of the Retry the client answers. Null where there was none.
     retry_source: ?wire.ConnectionId = null,
     /// The id this end is sent to by.

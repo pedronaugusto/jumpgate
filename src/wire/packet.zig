@@ -1,5 +1,5 @@
-//! Packets of QUIC version 1 (RFC 9000 §17) in a datagram's bytes: read as far as they can be before their
-//! header's protection is taken off, and after; and written, with a place kept for what comes last.
+//! Packets of QUIC versions 1 (RFC 9000 §17) and 2 (RFC 9369 §3.2) in a datagram's bytes: read as far as they can be
+//! before their header's protection is taken off, and after; and written, with a place kept for what comes last.
 //! The keys are the caller's. Here is where the bytes they work on lie.
 //!
 //! A packet is read in place: `Packets` gives a `Sealed`, whose `sample` makes a mask, `unmask` takes it off and
@@ -8,13 +8,13 @@ const std = @import("std");
 const varint = @import("varint.zig");
 const Cursor = @import("Cursor.zig");
 const Code = @import("code.zig").Code;
-const Version = @import("version.zig").Version;
+const Spoken = @import("version.zig").Spoken;
 const ConnectionId = @import("ConnectionId.zig");
 const packet_number = @import("packet/number.zig");
 const invariant = @import("invariant.zig");
 const Io = std.Io;
 
-/// The bytes a packet's seal adds to its payload, the same for every cipher of version 1 (RFC 9001 §5.3).
+/// The bytes a packet's seal adds to its payload, the same for every cipher of both versions (RFC 9001 §5.3).
 pub const tag_len = 16;
 /// The bytes of a sealed payload that a header's mask is made from (RFC 9001 §5.4.2).
 pub const sample_len = 16;
@@ -25,7 +25,7 @@ pub const min_initial_datagram = 1200;
 
 /// The most bytes of a packet number: a sample is taken past them, whatever the number has.
 const max_number_len = 4;
-/// Set in the first byte of every packet of version 1.
+/// Set in the first byte of every packet of both versions.
 const fixed_bit: u8 = 0x40;
 
 /// The packets that carry frames.
@@ -56,16 +56,43 @@ pub const Type = enum(u3) {
     }
 };
 
-/// Whether a datagram of version 1 begins with a packet of early data, by its first byte. Such a datagram may be smaller
-/// than the one a client's first packet comes in.
+/// Whether a datagram begins with a packet of early data, by its first byte and its version, which must be one spoken
+/// here. Such a datagram may be smaller than the one a client's first packet comes in.
 pub fn beginsEarly(datagram: []const u8) bool {
-    if (datagram.len == 0) return false;
-    const has_long_form = (datagram[0] & invariant.long_form) != 0;
-    return has_long_form and (datagram[0] >> 4) & 0b11 == @backingInt(Type.zero_rtt);
+    const long = switch (invariant.parse(datagram) catch return false) {
+        .long => |long| long,
+        .short => return false,
+    };
+    const version = long.version.spoken() orelse return false;
+    return LongType.of(version, long.first) == .zero_rtt;
 }
 
-/// What a Retry has in the two bits that say a long header's type.
-const retry_type = 3;
+/// What the two bits of a long header say that give its type. Version 2 has other numbers for the same types
+/// (RFC 9369 §3.2), so that nobody takes those of version 1 for fixed.
+const LongType = enum(u2) {
+    initial,
+    zero_rtt,
+    handshake,
+    retry,
+
+    /// What the first byte says in a packet of `version`.
+    fn of(version: Spoken, first: u8) LongType {
+        const bits: u2 = @truncate(first >> 4);
+        return switch (version) {
+            .v1 => @fromBackingInt(bits),
+            // Version 2's are one higher, and Retry, the last, is 0.
+            .v2 => @fromBackingInt(bits -% 1),
+        };
+    }
+
+    /// The bits that say it in a packet of `version`.
+    fn number(kind: LongType, version: Spoken) u2 {
+        return switch (version) {
+            .v1 => @backingInt(kind),
+            .v2 => @backingInt(kind) +% 1,
+        };
+    }
+};
 
 /// One packet of a datagram.
 pub const Packet = union(enum) {
@@ -82,7 +109,7 @@ pub const Packet = union(enum) {
 pub const Error = error{
     /// The packet ends before its fields do, or its length runs past the datagram.
     Truncated,
-    /// The bit is 0 that every packet of version 1 has set.
+    /// The bit is 0 that every packet of both versions has set.
     NoFixedBit,
     /// Too short for the sample its header's mask is made from.
     NoSample,
@@ -119,18 +146,18 @@ pub const Packets = struct {
             .short => |short| return .{ .sealed = try packets.nextShort(bytes, short) },
         };
         if (long.version == .negotiation) return .{ .negotiation = try .parse(long) };
-        if (long.version != .v1) return .{ .unsupported = long };
+        const version = long.version.spoken() orelse return .{ .unsupported = long };
         if ((long.first & fixed_bit) == 0) return error.NoFixedBit;
-        const kind: Type = switch (@as(u2, @truncate(long.first >> 4))) {
-            0 => .initial,
-            1 => .zero_rtt,
-            2 => .handshake,
-            retry_type => return .{ .retry = try .parse(bytes, long) },
+        const kind: Type = switch (LongType.of(version, long.first)) {
+            .initial => .initial,
+            .zero_rtt => .zero_rtt,
+            .handshake => .handshake,
+            .retry => return .{ .retry = try .parse(bytes, long, version) },
         };
-        return .{ .sealed = try packets.nextLong(bytes, long, kind) };
+        return .{ .sealed = try packets.nextLong(bytes, long, version, kind) };
     }
 
-    fn nextLong(packets: *Packets, bytes: []u8, long: invariant.Long, kind: Type) Error!Sealed {
+    fn nextLong(packets: *Packets, bytes: []u8, long: invariant.Long, version: Spoken, kind: Type) Error!Sealed {
         const destination: ConnectionId = try .init(long.destination);
         const source: ConnectionId = try .init(long.source);
         var cursor: Cursor = .init(long.rest);
@@ -140,7 +167,7 @@ pub const Packets = struct {
         packets.rest = bytes[end..];
         try packets.goesWithFirst(&destination);
         if (length < max_number_len + sample_len) return error.NoSample;
-        return .{ .type = kind, .destination = destination, .source = source, .token = token, .bytes = bytes[0..end], .number_at = end - length };
+        return .{ .type = kind, .version = version, .destination = destination, .source = source, .token = token, .bytes = bytes[0..end], .number_at = end - length };
     }
 
     fn nextShort(packets: *Packets, bytes: []u8, short: invariant.Short) Error!Sealed {
@@ -149,7 +176,7 @@ pub const Packets = struct {
         try packets.goesWithFirst(&destination);
         const number_at = 1 + destination.len();
         if (bytes.len - number_at < max_number_len + sample_len) return error.NoSample;
-        return .{ .type = .one_rtt, .destination = destination, .source = .empty, .token = "", .bytes = bytes, .number_at = number_at };
+        return .{ .type = .one_rtt, .version = null, .destination = destination, .source = .empty, .token = "", .bytes = bytes, .number_at = number_at };
     }
 
     fn goesWithFirst(packets: *Packets, destination: *const ConnectionId) error{OtherDestination}!void {
@@ -162,6 +189,8 @@ pub const Packets = struct {
 /// A packet as it came: its header still protected, its payload still sealed.
 pub const Sealed = struct {
     type: Type,
+    /// The version of a long header. A 1-RTT packet does not say it: null.
+    version: ?Spoken,
     destination: ConnectionId,
     /// Empty in a 1-RTT packet, which does not give one.
     source: ConnectionId,
@@ -239,6 +268,7 @@ pub fn codeOf(err: ReservedError) Code {
 
 /// A server's answer that asks the client to come again with a token (§17.2.5).
 pub const Retry = struct {
+    version: Spoken,
     destination: ConnectionId,
     source: ConnectionId,
     token: []const u8,
@@ -246,11 +276,12 @@ pub const Retry = struct {
     covered: []const u8,
     tag: *const [tag_len]u8,
 
-    fn parse(bytes: []const u8, long: invariant.Long) Error!Retry {
+    fn parse(bytes: []const u8, long: invariant.Long, version: Spoken) Error!Retry {
         if (long.rest.len < tag_len) return error.Truncated;
         const token = long.rest[0 .. long.rest.len - tag_len];
         if (token.len == 0) return error.EmptyRetryToken;
         return .{
+            .version = version,
             .destination = try .init(long.destination),
             .source = try .init(long.source),
             .token = token,
@@ -262,6 +293,8 @@ pub const Retry = struct {
 
 /// A Retry packet to send, without its tag.
 pub const RetryHeader = struct {
+    /// The one of the packet it answers.
+    version: Spoken = .v1,
     /// The client's id.
     destination: ConnectionId,
     /// The id the client is to send to from now on, not the one it sent to.
@@ -274,7 +307,7 @@ pub const RetryHeader = struct {
     /// Writes the packet up to its tag. The 16 bytes of the tag follow it, and the datagram ends there.
     pub fn write(header: RetryHeader, w: *Io.Writer) (Io.Writer.Error || error{EmptyRetryToken})!void {
         if (header.token.len == 0) return error.EmptyRetryToken;
-        try writeLong(w, retry_type, header.unused, &header.destination, &header.source);
+        try writeLong(w, header.version, .retry, header.unused, &header.destination, &header.source);
         try w.writeAll(header.token);
     }
 };
@@ -285,16 +318,17 @@ pub fn writeRetryPrefix(w: *Io.Writer, original: *const ConnectionId) Io.Writer.
     try writeId(w, original);
 }
 
-/// The header of a packet to write.
+/// The header of a packet to write. A long one is of version 1 where nothing else is said.
 pub const Header = union(Type) {
     initial: Initial,
     zero_rtt: Ids,
     handshake: Ids,
     one_rtt: OneRtt,
 
-    pub const Ids = struct { destination: ConnectionId, source: ConnectionId };
+    pub const Ids = struct { version: Spoken = .v1, destination: ConnectionId, source: ConnectionId };
 
     pub const Initial = struct {
+        version: Spoken = .v1,
         destination: ConnectionId,
         source: ConnectionId,
         /// What a Retry or an earlier connection gave the client. A server sends none.
@@ -308,12 +342,12 @@ pub const Header = union(Type) {
         const low: u4 = @backingInt(number_len);
         switch (header.*) {
             .initial => |*initial| {
-                try writeLong(w, 0, low, &initial.destination, &initial.source);
+                try writeLong(w, initial.version, .initial, low, &initial.destination, &initial.source);
                 try varint.write(w, @intCast(initial.token.len)); // safe: no slice has 2^62 bytes
                 try w.writeAll(initial.token);
             },
-            .zero_rtt => |*ids| try writeLong(w, 1, low, &ids.destination, &ids.source),
-            .handshake => |*ids| try writeLong(w, 2, low, &ids.destination, &ids.source),
+            .zero_rtt => |*ids| try writeLong(w, ids.version, .zero_rtt, low, &ids.destination, &ids.source),
+            .handshake => |*ids| try writeLong(w, ids.version, .handshake, low, &ids.destination, &ids.source),
             .one_rtt => |*short| {
                 const spin: u8 = if (short.spin) 0x20 else 0;
                 try w.writeByte(fixed_bit | spin | (@as(u8, short.key_phase) << 2) | low);
@@ -323,10 +357,10 @@ pub const Header = union(Type) {
     }
 };
 
-/// The part of a long header every packet of version 1 has.
-fn writeLong(w: *Io.Writer, kind: u2, low: u4, destination: *const ConnectionId, source: *const ConnectionId) Io.Writer.Error!void {
-    try w.writeByte(invariant.long_form | fixed_bit | (@as(u8, kind) << 4) | low);
-    try w.writeInt(u32, @backingInt(Version.v1), .big);
+/// The part of a long header every packet has.
+fn writeLong(w: *Io.Writer, version: Spoken, kind: LongType, low: u4, destination: *const ConnectionId, source: *const ConnectionId) Io.Writer.Error!void {
+    try w.writeByte(invariant.long_form | fixed_bit | (@as(u8, kind.number(version)) << 4) | low);
+    try w.writeInt(u32, @backingInt(version.number()), .big);
     try writeId(w, destination);
     try writeId(w, source);
 }

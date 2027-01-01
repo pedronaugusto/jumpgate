@@ -21,6 +21,7 @@ const aegis = @import("aegis");
 const cloak = @import("cloak");
 const wire = @import("../wire.zig");
 const time = @import("../connection/time.zig");
+const Keyring = @import("../connection/Keyring.zig");
 const Table = @import("Table.zig");
 const Keys = @import("Keys.zig");
 const Allowance = @import("Allowance.zig");
@@ -103,6 +104,8 @@ pub const Options = struct {
     is_dealing: bool = false,
     /// Whether clients are met at all.
     is_serving: bool,
+    /// The versions clients are met in. To one that comes in another these are listed.
+    versions: wire.VersionOrder = .default,
     limits: Limits = .{},
 };
 
@@ -117,6 +120,8 @@ pub const Arrival = struct {
     source: ConnectionId,
     /// Where the client sent its very first packet: `destination`, but after a Retry.
     original: ConnectionId,
+    /// The packet's version.
+    version: wire.SpokenVersion,
     /// Whether it answers a Retry of ours.
     is_retried: bool = false,
     /// Whether the address is the client's own.
@@ -180,6 +185,7 @@ siblings: u8,
 common: ?*Common,
 is_dealing: bool,
 is_serving: bool,
+versions: wire.VersionOrder,
 /// Entries that are not absent, those of them that wait for the program, and those with an address nobody has proven.
 connections: u32 = 0,
 waiting: u32 = 0,
@@ -236,6 +242,7 @@ pub fn init(dispatch: *Dispatch, now: Instant, options: *const Options) void {
         .common = options.common,
         .is_dealing = options.is_dealing,
         .is_serving = options.is_serving,
+        .versions = options.versions,
         .crowd_key = undefined,
     };
     if (options.common) |common| if (options.is_serving) common.open(options.number);
@@ -293,8 +300,8 @@ fn routeAny(dispatch: *Dispatch, now: Instant, from: *const IpAddress, datagram:
     };
 }
 
-/// Every packet of version 1 has the second bit set, and so has whatever else we send. What does not is another protocol's
-/// (RFC 9443), or a Version Negotiation packet, where the bit is only asked for.
+/// Every packet of versions 1 and 2 has the second bit set, and so has whatever else we send. What does not is another
+/// protocol's (RFC 9443), or a Version Negotiation packet, where the bit is only asked for.
 fn isForeign(datagram: []const u8) bool {
     if (datagram.len == 0) return true;
     if ((datagram[0] & 0x40) != 0) return false;
@@ -413,7 +420,8 @@ fn routeLong(
     is_dealt: bool,
     room: *Room,
 ) Route {
-    if (long.version != .v1 and long.version != .negotiation) return dispatch.answerVersion(now, long, datagram.len, room);
+    const spoken = long.version.spoken();
+    if (spoken == null and long.version != .negotiation) return dispatch.answerVersion(now, long, datagram.len, room);
     const id = ConnectionId.init(long.destination) catch |err| switch (err) {
         error.ConnectionIdTooLong => return dispatch.drop(.unreadable),
     };
@@ -421,7 +429,9 @@ fn routeLong(
     // A client may choose an id that names an endpoint, and one that answers a Retry has one that does: it is that one's.
     const named = if (is_dealt) dispatch.number else dispatch.namedBy(&id);
     if (named) |number| if (number != dispatch.number) return .{ .sibling = number };
-    if (long.version == .negotiation) return dispatch.drop(.unknown);
+    const version = spoken orelse return dispatch.drop(.unknown);
+    // Clients are met in those the program permits. A connection that this end began may be in another.
+    if (!dispatch.versions.contains(version)) return dispatch.answerVersion(now, long, datagram.len, room);
     if (!dispatch.is_serving) return dispatch.dealOn(id.slice());
     if (named == null and dispatch.is_dealing) {
         // It meets clients itself, whoever stopped meanwhile.
@@ -431,13 +441,13 @@ fn routeLong(
     return dispatch.meet(now, from, datagram, room);
 }
 
-/// A version this end does not speak. A client's first datagram is large, whatever its version: a small one is no client's
+/// A version clients are not met in. A client's first datagram is large, whatever its version: a small one is no client's
 /// (§5.2.2).
 fn answerVersion(dispatch: *Dispatch, now: Instant, long: *const wire.invariant.Long, len: usize, room: *Room) Route {
     if (len < wire.packet.min_initial_datagram) return dispatch.drop(.unreadable);
     if (!dispatch.is_serving) return dispatch.dealOn(long.destination);
     if (!dispatch.allowance.take(now)) return dispatch.drop(.unanswered);
-    return .{ .answer = answers.negotiation(room, long, dispatch.drawer()) };
+    return .{ .answer = answers.negotiation(room, &dispatch.versions, long, dispatch.drawer()) };
 }
 
 /// A packet to an id nobody has: a client's first, or nothing.
@@ -454,8 +464,15 @@ fn meet(dispatch: *Dispatch, now: Instant, from: *const IpAddress, datagram: []u
     if (sealed.type != .initial and sealed.type != .zero_rtt) return dispatch.drop(.unknown);
     if (sealed.destination.len() < least_first_id) return dispatch.drop(.unreadable);
     if (sealed.type == .zero_rtt) return .{ .ahead = sealed.destination };
-    var arrival: Arrival = .{ .from = from.*, .at = now, .destination = sealed.destination, .source = sealed.source, .original = sealed.destination };
-    if (sealed.token.len > 0) switch (token.open(sealed.token, &dispatch.keys, dispatch.date(now), dispatch.limits.lifetimes, from, &sealed.destination)) {
+    var arrival: Arrival = .{
+        .from = from.*,
+        .at = now,
+        .destination = sealed.destination,
+        .source = sealed.source,
+        .original = sealed.destination,
+        .version = sealed.version orelse aegis.assert.never("a long header says its version"),
+    };
+    if (sealed.token.len > 0) switch (token.open(sealed.token, &dispatch.keys, dispatch.date(now), dispatch.limits.lifetimes, .{ .address = from, .version = arrival.version }, &sealed.destination)) {
         .retry => |original| {
             arrival.original = original;
             arrival.is_retried = true;
@@ -476,7 +493,7 @@ fn meet(dispatch: *Dispatch, now: Instant, from: *const IpAddress, datagram: []u
     if (dispatch.waiting >= dispatch.limits.waiting) return dispatch.drop(.crowded);
     if (dispatch.waiting_from.reaches(crowd, @max(1, dispatch.limits.waiting / crowd_share))) return dispatch.drop(.crowded);
     // Last, as it costs the most: what is told no or asked to come again needs no opening.
-    if (!isSealed(&sealed)) return dispatch.drop(.unreadable);
+    if (!isSealed(&sealed, arrival.version)) return dispatch.drop(.unreadable);
     return .{ .new = arrival };
 }
 
@@ -563,10 +580,10 @@ pub fn haveStrangersTheirShare(dispatch: *const Dispatch) bool {
 /// Whether an Initial packet is sealed with the keys of the id it goes to (RFC 9001 §5.2). Anybody can make those, so it
 /// says nothing of who sent it, but whatever else looks like a first packet is told from one before it costs any memory.
 /// The packet's bytes are as they came after.
-fn isSealed(sealed: *const wire.packet.Sealed) bool {
+fn isSealed(sealed: *const wire.packet.Sealed, version: wire.SpokenVersion) bool {
     var keys: cloak.tls.quic.Keys = undefined;
-    keys.initInitial(.v1, .client, sealed.destination.slice()) catch |err| switch (err) {
-        error.InvalidConnectionId => aegis.assert.never("an id of version 1 has 20 bytes at most"),
+    keys.initInitial(Keyring.ciphersOf(version), .client, sealed.destination.slice()) catch |err| switch (err) {
+        error.InvalidConnectionId => aegis.assert.never("an id has 20 bytes at most in both versions"),
     };
     defer keys.deinit();
     const first = &sealed.bytes[0];
@@ -595,7 +612,7 @@ fn turnAway(dispatch: *Dispatch, now: Instant, arrival: *const Arrival, code: wi
 /// The datagram that tells a client no: with a code, and words of which 128 bytes are kept.
 pub fn refuse(dispatch: *Dispatch, arrival: *const Arrival, code: wire.Code, reason: []const u8, room: *Room) []const u8 {
     dispatch.counts.refused += 1;
-    return answers.refusal(room, &arrival.source, &arrival.destination, code, reason);
+    return answers.refusal(room, arrival.version, &arrival.source, &arrival.destination, code, reason);
 }
 
 /// The datagram that asks a client to come again and show that its address is its own. Null for one that did: it is asked
@@ -605,13 +622,20 @@ pub fn retry(dispatch: *Dispatch, now: Instant, arrival: *const Arrival, room: *
     dispatch.counts.retried += 1;
     const source = name.make(dispatch.drawer(), dispatch.number);
     var bytes: [token.len]u8 = undefined;
-    token.sealRetry(&bytes, &dispatch.keys, dispatch.drawer(), dispatch.date(now), &arrival.from, &source, &arrival.original);
-    return answers.retry(room, &arrival.source, &arrival.original, &source, &bytes, dispatch.drawer());
+    token.sealRetry(&bytes, &dispatch.keys, dispatch.drawer(), dispatch.date(now), .{ .address = &arrival.from, .version = arrival.version }, &source, &arrival.original);
+    return answers.retry(room, &.{
+        .version = arrival.version,
+        .destination = arrival.source,
+        .source = source,
+        .token = &bytes,
+        .unused = dispatch.drawer().int(u4),
+    }, &arrival.original);
 }
 
-/// A token with which the client at `to` is believed the next time, once.
-pub fn addressToken(dispatch: *Dispatch, now: Instant, to: *const IpAddress, out: *[token.len]u8) void {
-    token.sealAddress(out, &dispatch.keys, dispatch.drawer(), dispatch.date(now), to);
+/// A token with which the client at `to` is believed the next time, once, where it begins in `version`: the one its
+/// connection of now has come to (`Connection.version`, RFC 9369 §5).
+pub fn addressToken(dispatch: *Dispatch, now: Instant, to: *const IpAddress, version: wire.SpokenVersion, out: *[token.len]u8) void {
+    token.sealAddress(out, &dispatch.keys, dispatch.drawer(), dispatch.date(now), .{ .address = to, .version = version });
 }
 
 // Entries.

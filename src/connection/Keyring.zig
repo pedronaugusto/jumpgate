@@ -1,6 +1,10 @@
 //! The keys a connection's packets are sealed and opened with (RFC 9001): which key a packet has, when a key is made
 //! and when it is erased, key phases, and how often a key may be used. The ciphers are cloak's.
 //!
+//! Each version of QUIC makes its keys by other constants (RFC 9369 §3.3). A connection that goes over to another version
+//! while its handshake lasts has the keys of Initial packets of both for a while, those of early data of the version it
+//! began in, and all others of the version it goes on in.
+//!
 //! It is used where it lies: keys are not copied.
 const std = @import("std");
 const aegis = @import("aegis");
@@ -13,6 +17,7 @@ const Span = time.Span;
 const PacketNumber = wire.PacketNumber;
 const Space = wire.packet_number.Space;
 const Packet = wire.packet;
+const Spoken = wire.SpokenVersion;
 
 pub const Suite = Keys.Suite;
 pub const Direction = cloak.tls.quic.Handshake.Direction;
@@ -39,7 +44,13 @@ const Slot = struct {
 
 const Pair = struct { read: Slot = .{}, write: Slot = .{} };
 
-initial: Pair = .{},
+/// The version packets are sent in, early ones apart, and keys are made for.
+version: Spoken = .v1,
+/// The version the client began in, which early data stays in (RFC 9369 §4.1).
+original: Spoken = .v1,
+/// What Initial packets are opened with, by their version, and what they are sealed with.
+initial_reads: std.enums.EnumArray(Spoken, Slot) = .initFill(.{}),
+initial_write: Slot = .{},
 /// A client's early data (§5.6): one end seals with it and the other opens.
 early: Pair = .{},
 handshake: Pair = .{},
@@ -76,19 +87,47 @@ pub fn deinit(keyring: *Keyring) void {
     keyring.* = undefined;
 }
 
-/// Makes the Initial keys, from the id the client's first packet went to, or its first after a Retry.
-pub fn installInitial(keyring: *Keyring, role: wire.Role, id: *const wire.ConnectionId) void {
+/// Makes the Initial keys of the version the client begins in, from the id its first packet went to, or its first after a
+/// Retry.
+pub fn installInitial(keyring: *Keyring, role: wire.Role, version: Spoken, id: *const wire.ConnectionId) void {
     keyring.discard(.initial);
-    const pair = &keyring.initial;
-    initInitial(&pair.write, role, id);
-    initInitial(&pair.read, role.peer(), id);
+    keyring.original = version;
+    keyring.goOver(role, version, id);
 }
 
-fn initInitial(slot: *Slot, sender: wire.Role, id: *const wire.ConnectionId) void {
-    slot.keys.initInitial(.v1, if (sender == .client) .client else .server, id.slice()) catch |err| switch (err) {
-        error.InvalidConnectionId => aegis.assert.never("an id of version 1 has 20 bytes at most"),
+/// Goes on in `version`: Initial packets are sealed for it from here on, and the keys to come are made for it. Those of the
+/// version before still open, for what comes late and for a client that has not heard of it (RFC 9369 §4.1).
+pub fn goOver(keyring: *Keyring, role: wire.Role, version: Spoken, id: *const wire.ConnectionId) void {
+    keyring.version = version;
+    keyring.initial_write.drop();
+    initInitial(&keyring.initial_write, role, version, id);
+    keyring.listen(role, version, id);
+}
+
+/// Whether the connection goes on in another version than it began in.
+pub fn hasGoneOver(keyring: *const Keyring) bool {
+    return keyring.version != keyring.original;
+}
+
+/// Makes the keys that Initial packets of `version` are opened with, where they are not here yet.
+pub fn listen(keyring: *Keyring, role: wire.Role, version: Spoken, id: *const wire.ConnectionId) void {
+    const slot = keyring.initial_reads.getPtr(version);
+    if (!slot.is_live) initInitial(slot, role.peer(), version, id);
+}
+
+fn initInitial(slot: *Slot, sender: wire.Role, version: Spoken, id: *const wire.ConnectionId) void {
+    slot.keys.initInitial(ciphersOf(version), if (sender == .client) .client else .server, id.slice()) catch |err| switch (err) {
+        error.InvalidConnectionId => aegis.assert.never("an id has 20 bytes at most in both versions"),
     };
     slot.is_live = true;
+}
+
+/// The version as cloak names it.
+pub fn ciphersOf(version: Spoken) cloak.tls.quic.Version {
+    return switch (version) {
+        .v1 => .v1,
+        .v2 => .v2,
+    };
 }
 
 /// Makes the keys of a secret the handshake gave.
@@ -99,7 +138,7 @@ pub fn install(keyring: *Keyring, space: Space, direction: Direction, suite: Sui
         .application => if (direction == .read) &keyring.reads[keyring.turn] else &keyring.writes[keyring.phase],
     };
     slot.drop();
-    slot.keys.init(.v1, suite, secret);
+    slot.keys.init(ciphersOf(keyring.version), suite, secret);
     slot.is_live = true;
     if (space != .application) return;
     keyring.suite = suite;
@@ -113,7 +152,7 @@ pub fn install(keyring: *Keyring, space: Space, direction: Direction, suite: Sui
 pub fn installEarly(keyring: *Keyring, direction: Direction, suite: Suite, secret: []const u8) void {
     const slot = if (direction == .read) &keyring.early.read else &keyring.early.write;
     slot.drop();
-    slot.keys.init(.v1, suite, secret);
+    slot.keys.init(ciphersOf(keyring.original), suite, secret);
     slot.is_live = true;
     keyring.suite = suite;
 }
@@ -137,10 +176,13 @@ pub fn sealsEarly(keyring: *const Keyring) bool {
 /// Erases a space's keys. Packets of it are neither read nor written from here on.
 pub fn discard(keyring: *Keyring, space: Space) void {
     switch (space) {
-        .initial, .handshake => {
-            const pair = if (space == .initial) &keyring.initial else &keyring.handshake;
-            pair.read.drop();
-            pair.write.drop();
+        .initial => {
+            for (&keyring.initial_reads.values) |*slot| slot.drop();
+            keyring.initial_write.drop();
+        },
+        .handshake => {
+            keyring.handshake.read.drop();
+            keyring.handshake.write.drop();
         },
         .application => {
             keyring.discardEarly();
@@ -150,10 +192,15 @@ pub fn discard(keyring: *Keyring, space: Space) void {
     }
 }
 
+/// Whether an Initial packet of `version` can be opened.
+pub fn canReadInitial(keyring: *const Keyring, version: Spoken) bool {
+    return keyring.initial_reads.getPtrConst(version).is_live;
+}
+
 /// Whether packets of a space can be opened, early ones left aside: `canReadEarly`.
 pub fn canRead(keyring: *const Keyring, space: Space) bool {
     return switch (space) {
-        .initial => keyring.initial.read.is_live,
+        .initial => keyring.canReadInitial(keyring.version),
         .handshake => keyring.handshake.read.is_live,
         .application => keyring.reads[keyring.turn].is_live,
     };
@@ -161,7 +208,7 @@ pub fn canRead(keyring: *const Keyring, space: Space) bool {
 
 pub fn canWrite(keyring: *const Keyring, space: Space) bool {
     return switch (space) {
-        .initial => keyring.initial.write.is_live,
+        .initial => keyring.initial_write.is_live,
         .handshake => keyring.handshake.write.is_live,
         .application => keyring.writes[keyring.phase].is_live or keyring.sealsEarly(),
     };
@@ -180,12 +227,12 @@ pub const Opened = struct { number: PacketNumber, unmasked: Packet.Unmasked, pay
 
 pub const OpenError = error{ KeyUpdateRefused, CipherWornOut };
 
-/// Opens a packet of a space whose keys are here, in place. Null where it does not open: it is somebody else's, and
-/// dropped. `largest` is the largest number received in its space, `keep` how long the last phase's keys stay where
-/// this packet begins a new one.
+/// Opens a packet in place. Its keys are here: `canRead`, `canReadEarly`, and of its version `canReadInitial`. Null where it
+/// does not open: it is somebody else's, and dropped. `largest` is the largest number received in its space, `keep` how long
+/// the last phase's keys stay where this packet begins a new one.
 pub fn open(keyring: *Keyring, now: Instant, sealed_packet: *const Packet.Sealed, largest: ?PacketNumber, keep: Span) OpenError!?Opened {
     const header_keys = switch (sealed_packet.type) {
-        .initial => &keyring.initial.read,
+        .initial => keyring.initial_reads.getPtr(sealed_packet.version orelse aegis.assert.never("a long header says its version")),
         .zero_rtt => &keyring.early.read,
         .handshake => &keyring.handshake.read,
         .one_rtt => &keyring.reads[keyring.turn],
@@ -268,7 +315,7 @@ pub fn isWorn(keyring: *const Keyring) bool {
 /// Seals a packet and protects its header. It is a space's whose keys are here, and `number` was never used in it.
 pub fn seal(keyring: *Keyring, finished: *const Packet.Finished, number: PacketNumber) error{CipherWornOut}!void {
     const slot = switch (finished.type) {
-        .initial => &keyring.initial.write,
+        .initial => &keyring.initial_write,
         .zero_rtt => &keyring.early.write,
         .handshake => &keyring.handshake.write,
         .one_rtt => &keyring.writes[keyring.phase],

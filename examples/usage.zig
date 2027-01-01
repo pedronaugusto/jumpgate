@@ -8,7 +8,7 @@ pub fn main(init: std.process.Init) !void {
     @memcpy(datagram[0..header.len], header);
     var reply: [64]u8 = undefined;
     const answer = (try answerUnknown(&datagram, &reply)).?;
-    std.debug.assert(std.mem.eql(u8, answer[1..], "\x00\x00\x00\x00\x01\x09\x02\x01\x02\x00\x00\x00\x01"));
+    std.debug.assert(std.mem.eql(u8, answer[1..], "\x00\x00\x00\x00\x01\x09\x02\x01\x02\x00\x00\x00\x01\x6b\x33\x43\xcf"));
     try payloads();
 
     var client: Connection = undefined;
@@ -326,7 +326,7 @@ fn answerUnknown(datagram: []u8, reply: []u8) !?[]const u8 {
         const offer: wire.invariant.Offer = .{
             .destination = unknown.source,
             .source = unknown.destination,
-            .versions = &.{.v1},
+            .versions = &.{ .v1, .v2 },
         };
         var w: std.Io.Writer = .fixed(reply);
         try offer.write(&w);

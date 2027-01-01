@@ -133,7 +133,18 @@ test "keys change while a file comes: keyupdate" {
     }.body);
 }
 
-test "a version nobody has is answered with the one there is: versionnegotiation" {
+test "a client that begins in version 1 goes over to version 2, as its server likes that better: v2" {
+    for (1..4) |seed| try play(.{ .seed = seed, .weather = .{ .lost = 2 }, .server = .{ .is_serving = true, .versions = .{ .items = .{ .v2, .v1 }, .len = 2 } } }, struct {
+        fn body(io: Io, world: *World, endpoint: Endpoint, _: *Forwarder) anyerror!void {
+            const connection = try endpoint.connect(io, &world.middle_address, world.connecting());
+            defer connection.deinit(io);
+            for (files) |size| try World.fetch(io, connection, size);
+            try expect.equal(wire.SpokenVersion.v2, connection.version(io));
+        }
+    }.body);
+}
+
+test "a version nobody has is answered with those there are: versionnegotiation" {
     try play(.{}, struct {
         fn body(io: Io, world: *World, _: Endpoint, _: *Forwarder) anyerror!void {
             const socket = try world.client_address.bind(io, .{ .mode = .dgram });
@@ -148,7 +159,7 @@ test "a version nobody has is answered with the one there is: versionnegotiation
             const long = (try wire.invariant.parse(messages[0].data)).long;
             try expect.equal(wire.Version.negotiation, long.version);
             try expect.equalSlices(u8, "original", long.source);
-            try expect.equalSlices(u8, &.{ 0, 0, 0, 1 }, long.rest);
+            try expect.equalSlices(u8, "\x00\x00\x00\x01\x6b\x33\x43\xcf", long.rest);
         }
     }.body);
 }

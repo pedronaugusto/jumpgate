@@ -709,7 +709,9 @@ test "a client that hears that there is no way to its server is over, and none t
 
 test "a server that does not speak the version ends the attempt" {
     var pair: Pair = undefined;
-    try pair.init(.{});
+    var client = Pair.settings(1);
+    client.versions = try .init(&.{.v1});
+    try pair.init(.{ .client = client });
     defer pair.deinit();
     var buffer: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);

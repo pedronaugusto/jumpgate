@@ -12,7 +12,7 @@ pub const varint = @import("wire/varint.zig");
 pub const Cursor = @import("wire/Cursor.zig");
 /// What every version has in common (RFC 8999).
 pub const invariant = @import("wire/invariant.zig");
-/// Packets of version 1 (RFC 9000 §17).
+/// Packets of versions 1 (RFC 9000 §17) and 2 (RFC 9369 §3.2).
 pub const packet = @import("wire/packet.zig");
 /// Packet numbers, cut and restored (RFC 9000 §17.1 and appendix A).
 pub const packet_number = @import("wire/packet/number.zig");
@@ -22,7 +22,7 @@ pub const frame = @import("wire/frame.zig");
 pub const ack = @import("wire/ack.zig");
 /// Transport parameters (RFC 9000 §18).
 pub const Parameters = @import("wire/Parameters.zig");
-/// A connection id of version 1.
+/// A connection id of versions 1 and 2.
 pub const ConnectionId = @import("wire/ConnectionId.zig");
 /// The token of a stateless reset.
 pub const ResetToken = @import("wire/ResetToken.zig");
@@ -30,6 +30,10 @@ pub const ResetToken = @import("wire/ResetToken.zig");
 /// A code for closing a connection.
 pub const Code = @import("wire/code.zig").Code;
 pub const Version = @import("wire/version.zig").Version;
+/// One this package speaks.
+pub const SpokenVersion = @import("wire/version.zig").Spoken;
+/// Those an end speaks, in the order it likes them.
+pub const VersionOrder = @import("wire/version.zig").Order;
 pub const PacketNumber = packet_number.PacketNumber;
 /// The ECN mark of an IP header.
 pub const Mark = ack.Mark;

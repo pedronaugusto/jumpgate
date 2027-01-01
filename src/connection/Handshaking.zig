@@ -16,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const Space = wire.packet_number.Space;
 const ConnectionId = wire.ConnectionId;
 const Tls = cloak.tls.quic.Handshake;
+const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 
 /// How far ahead of the bytes that are missing a CRYPTO frame may reach (RFC 9000 §7.5 asks for 4096 at least). A
 /// chain of certificates has to fit.
@@ -49,6 +50,19 @@ pub const EarlyData = struct {
     takes_unproven: bool = false,
 };
 
+/// What a server seals its tickets with.
+pub const TicketKeys = cloak.tls.TicketKeys;
+
+/// The versions of a connection as it begins (RFC 9368).
+pub const Versions = struct {
+    /// Those this end speaks, the one it likes best first.
+    own: wire.VersionOrder,
+    /// The one of them the client's first packet is in.
+    original: wire.SpokenVersion,
+    /// Whether a client begins in that one because of the versions a server listed, which it then holds the server to.
+    is_second: bool = false,
+};
+
 /// What cloak needs to know, for either role. `parameters` is left empty, and so is what cloak itself is told of early data:
 /// the connection fills both in.
 pub const Terms = union(wire.Role) {
@@ -58,7 +72,9 @@ pub const Terms = union(wire.Role) {
         early: bool,
     },
     server: struct {
+        /// Its `tickets` are those of version 1.
         tls: Tls.ServerOptions,
+        tickets_v2: ?*TicketKeys,
         early: ?EarlyData,
         /// Whether the client's address is proven by what its first packet brought.
         is_proven: bool,
@@ -89,7 +105,7 @@ const Memory = struct {
         var w: std.Io.Writer = .fixed(into[1..]);
         memory.parameters.write(&w, .server) catch |err| switch (err) {
             error.WriteFailed => aegis.assert.never("the buffer holds what is remembered"),
-            error.ServerOnlyParameter, error.MissingConnectionId, error.PreferredAddressWithoutId => aegis.assert.never("it has the two ids, and no other address"),
+            error.ServerOnlyParameter, error.MissingConnectionId, error.PreferredAddressWithoutId, error.ChosenVersionNotListed => aegis.assert.never("it has the two ids, no other address and no version"),
         };
         into[0] = @intCast(w.end); // safe: at most `max_remembered_len`
         w.writeAll(memory.context) catch |err| switch (err) {
@@ -114,6 +130,11 @@ pub const Expected = struct {
     /// Where the client sent its first packet, and the source of a Retry. For a client to check.
     original: ConnectionId,
     retry: ?ConnectionId,
+
+    /// The id both ends make the keys of Initial packets from.
+    fn firstId(expected: *const Expected) *const ConnectionId {
+        return if (expected.retry) |*retry| retry else &expected.original;
+    }
 };
 
 /// Where the messages after the handshake begin and end. cloak puts messages together itself, and of one it refuses it
@@ -147,11 +168,17 @@ const Level = struct { out: SendBuffer = .{}, in: Assembler = .{} };
 
 tls: Tls,
 role: wire.Role,
+versions: Versions,
+/// Whether the version the connection goes on in is known: the keyring's (RFC 9369 §4.1).
+is_settled: bool = false,
+/// What a client keeps its sessions of version 2 under.
+namespace: [Hmac.mac_length]u8 = undefined,
 levels: std.enums.EnumArray(Space, Level) = .initFill(.{}),
 /// The message of the level `application` that is read.
 cut: Cut = .{},
 /// This end's parameters, as cloak sends them.
 encoded: [wire.Parameters.max_encoded_len]u8 = undefined,
+encoded_len: usize = 0,
 /// What the peer said of itself. To be relied on once there is an `info`.
 peer: ?wire.Parameters = null,
 early: Early = .none,
@@ -170,32 +197,42 @@ info: ?Info = null,
 
 const Handshaking = @This();
 
-/// Makes the handshake in place.
-pub fn init(handshaking: *Handshaking, gpa: Allocator, terms: Terms, parameters: *const wire.Parameters) InitError!void {
-    handshaking.* = .{ .tls = undefined, .role = std.meta.activeTag(terms) };
+/// Makes the handshake in place. `parameters` name `versions.original` as the one chosen.
+pub fn init(handshaking: *Handshaking, gpa: Allocator, terms: Terms, versions: *const Versions, parameters: *const wire.Parameters) InitError!void {
+    if (!versions.own.contains(versions.original)) return error.InvalidOptions;
+    handshaking.* = .{ .tls = undefined, .role = std.meta.activeTag(terms), .versions = versions.* };
     var w: std.Io.Writer = .fixed(&handshaking.encoded);
     parameters.write(&w, handshaking.role) catch |err| switch (err) {
         error.WriteFailed => aegis.assert.never("the buffer holds any parameters"),
         else => |refused| return refused,
     };
+    handshaking.encoded_len = w.end;
     switch (terms) {
         .client => |*given| {
             if (given.tls.parameters.len > 0 or given.tls.early_data) return error.InvalidOptions;
             var options = given.tls;
             options.parameters = w.buffered();
             options.early_data = given.early;
+            // A session is good for the version it came in alone (RFC 9369 §5).
+            if (options.resumption) |*resumption| if (versions.original == .v2) {
+                Hmac.create(&handshaking.namespace, resumption.namespace, "jumpgate sessions of QUIC version 2");
+                resumption.namespace = &handshaking.namespace;
+            };
             handshaking.tls = try Tls.client(gpa, options);
         },
         .server => |*given| {
             if (given.tls.parameters.len > 0 or given.tls.early_data != null) return error.InvalidOptions;
             var options = given.tls;
             options.parameters = w.buffered();
-            if (given.early) |*early| {
+            // Keys that open tickets of both versions would have those of one believed in the other.
+            if (given.tickets_v2) |keys| if (given.tls.tickets == keys) return error.InvalidOptions;
+            if (versions.original == .v2) options.tickets = given.tickets_v2;
+            if (given.early) |*early| if (versions.original == .v1 or options.tickets != null) {
                 if (early.context.len > max_context) return error.InvalidOptions;
                 handshaking.offer = .{ .parameters = parameters.remembered(), .context = early.context };
                 handshaking.is_open = given.is_proven or early.takes_unproven;
                 options.early_data = .{ .guard = early.guard, .remembered = handshaking.offer.?.write(&handshaking.memory) };
-            }
+            };
             handshaking.tls = try Tls.server(gpa, options);
         },
     }
@@ -226,6 +263,8 @@ pub fn receive(handshaking: *Handshaking, gpa: Allocator, space: Space, frame: *
     const end = frame.offset + @as(u62, @intCast(frame.data.len)); // safe: `Frames` refuses one that ends past 2^62-1
     const most: u62 = if (space == .initial and handshaking.role == .server) max_hello_ahead else max_ahead;
     if (end -| in.read > most) return error.CryptoBufferExceeded;
+    // A server sends them in the version the connection goes on in, and in no other.
+    if (space == .initial and handshaking.role == .client) handshaking.is_settled = true;
     return in.insert(gpa, frame.offset, frame.data);
 }
 
@@ -247,7 +286,7 @@ pub fn drive(handshaking: *Handshaking, gpa: Allocator, keyring: *Keyring, rando
             answer_given catch |err| return faultOf(err);
             continue;
         }
-        if (!try handshaking.feed(gpa)) return;
+        if (!try handshaking.feed(gpa, keyring)) return;
     }
 }
 
@@ -264,6 +303,12 @@ fn take(handshaking: *Handshaking, gpa: Allocator, keyring: *Keyring, event: Tls
     const tls = &handshaking.tls;
     switch (event) {
         .handshake_data => |data| {
+            // A server that says something before it has read the client's parameters, as to ask for another hello, says it in
+            // the version the client began in, and that settles it.
+            if (data.level == .initial and handshaking.role == .server) handshaking.is_settled = true;
+            // After the handshake a server sends tickets alone. Their keys are those of the version the client began in, and
+            // they would count as of the one it went over to (RFC 9369 §5).
+            if (data.level == .application and keyring.hasGoneOver()) return tls.ack(data.bytes.len);
             try handshaking.levels.getPtr(spaceOf(data.level)).out.write(gpa, data.bytes);
             tls.ack(data.bytes.len);
         },
@@ -284,6 +329,10 @@ fn take(handshaking: *Handshaking, gpa: Allocator, keyring: *Keyring, event: Tls
         },
         .peer_parameters => |bytes| {
             const parameters = handshaking.readParameters(bytes, expected) catch |err| {
+                tls.rejectParameters(.illegal_parameter);
+                return err;
+            };
+            handshaking.settle(keyring, &parameters, expected) catch |err| {
                 tls.rejectParameters(.illegal_parameter);
                 return err;
             };
@@ -359,13 +408,66 @@ fn readParameters(handshaking: *const Handshaking, bytes: []const u8, expected: 
     return parameters;
 }
 
+/// Goes by what the peer says of its versions (RFC 9368 §4): a server takes the one the connection goes on in, and a client
+/// checks it. A peer that says nothing stays in the version the client began in, as one that knows version 1 alone.
+fn settle(handshaking: *Handshaking, keyring: *Keyring, peer: *const wire.Parameters, expected: *const Expected) error{VersionMismatch}!void {
+    const information = if (peer.version_information) |*information| information else null;
+    if (handshaking.role == .client) return handshaking.checkVersions(keyring, information);
+    defer handshaking.is_settled = true;
+    const client = information orelse return;
+    if (client.chosen != keyring.original.number()) return error.VersionMismatch;
+    if (handshaking.is_settled) return;
+    // The client's version is in both lists.
+    const version = handshaking.versions.own.choose(&client.available) orelse keyring.original;
+    if (version == keyring.original) return;
+    keyring.goOver(.server, version, expected.firstId());
+    // cloak reads the parameters when it writes them into its answer, which comes after this.
+    handshaking.nameChosen(version);
+}
+
+/// `said` is what the server says, null where it says nothing.
+fn checkVersions(handshaking: *const Handshaking, keyring: *const Keyring, said: ?*const wire.Parameters.VersionInformation) error{VersionMismatch}!void {
+    const is_second = handshaking.versions.is_second;
+    const server = said orelse {
+        // A server of version 1 alone need not know the parameter: it counts as one that lists that version (§8).
+        if (is_second and keyring.version != .v1) return error.VersionMismatch;
+        return;
+    };
+    if (server.chosen != keyring.version.number()) return error.VersionMismatch;
+    if (!is_second) return;
+    // Whoever wrote the list that led here may have left out what the server would have been asked for first.
+    if (server.available.len == 0 and server.other == null) return error.VersionMismatch;
+    var known = server.available;
+    _ = known.add(keyring.version);
+    if (handshaking.versions.own.choose(&known) != keyring.original) return error.VersionMismatch;
+}
+
+/// Writes another chosen version into this end's parameters.
+fn nameChosen(handshaking: *Handshaking, version: wire.SpokenVersion) void {
+    var cursor: wire.Cursor = .init(handshaking.encoded[0..handshaking.encoded_len]);
+    while (!cursor.isEmpty()) {
+        const id = cursor.number() catch aegis.assert.never("this end wrote them");
+        const value = cursor.prefixed() catch aegis.assert.never("this end wrote them");
+        if (id != wire.Parameters.VersionInformation.id) continue;
+        const end = handshaking.encoded_len - cursor.rest.len;
+        std.mem.writeInt(u32, handshaking.encoded[end - value.len ..][0..4], @backingInt(version.number()), .big);
+        return;
+    }
+}
+
+/// Whether a packet with a long header of `version` may be this connection's, as far as its version is known: where it is
+/// not yet, in any this end speaks.
+pub fn admits(handshaking: *const Handshaking, keyring: *const Keyring, version: wire.SpokenVersion) bool {
+    return version == keyring.version or (!handshaking.is_settled and handshaking.versions.own.contains(version));
+}
+
 fn isSame(given: *const ?ConnectionId, expected: *const ConnectionId) error{ConnectionIdMismatch}!void {
     const id = given.* orelse return error.ConnectionIdMismatch;
     if (!id.eql(expected)) return error.ConnectionIdMismatch;
 }
 
 /// Hands cloak bytes that are in their order. Returns whether it took any.
-fn feed(handshaking: *Handshaking, gpa: Allocator) Fault.Error!bool {
+fn feed(handshaking: *Handshaking, gpa: Allocator, keyring: *const Keyring) Fault.Error!bool {
     for (std.enums.values(Space)) |space| {
         const in = &handshaking.levels.getPtr(space).in;
         const bytes = in.peek();
@@ -373,6 +475,13 @@ fn feed(handshaking: *Handshaking, gpa: Allocator) Fault.Error!bool {
         // After the handshake cloak is given one message at a time, so that a refusal is of a known one.
         var cut = handshaking.cut;
         const part = if (space == .application) bytes[0..cut.advance(bytes)] else bytes;
+        // cloak would keep it under the version this client began in, and it is of the one it went over to (RFC 9369 §5).
+        if (space == .application and cut.kind == Cut.ticket and handshaking.role == .client and keyring.hasGoneOver()) {
+            handshaking.cut = cut;
+            in.take(gpa, part.len);
+            in.fit(gpa);
+            return true;
+        }
         const used = handshaking.tls.receive(levelOf(space), part) catch |err| {
             return if (space == .application and handshaking.isForbidden(cut.kind, err)) error.HandshakeMessageForbidden else faultOf(err);
         };

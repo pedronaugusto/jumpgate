@@ -310,7 +310,7 @@ fn answerUnknown(datagram: []u8, reply: []u8) !?[]const u8 {
         const offer: wire.invariant.Offer = .{
             .destination = unknown.source,
             .source = unknown.destination,
-            .versions = &.{.v1},
+            .versions = &.{ .v1, .v2 },
         };
         var w: std.Io.Writer = .fixed(reply);
         try offer.write(&w);

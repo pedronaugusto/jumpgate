@@ -3,9 +3,11 @@
 //! connections of a program, and `save` and `load` carry it over the program's end.
 //!
 //! A token is offered once, the newest first, as whoever sees one twice knows it for the same client. It holds for the
-//! address the client had: from another it is as good as none, and does no harm. Any number of tasks may use this at once.
+//! address the client had: from another it is as good as none, and does no harm. And it holds for the version of QUIC its
+//! connection had, and is offered in no other (RFC 9369 §5). Any number of tasks may use this at once.
 const std = @import("std");
 const aegis = @import("aegis");
+const wire = @import("../wire.zig");
 const State = @import("../connection/State.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -15,8 +17,8 @@ const IpAddress = Io.net.IpAddress;
 pub const max_len = State.max_token;
 /// How many are kept of one server: for as many connections at once.
 const each = 4;
-/// What `save` begins with. Another version's bytes begin with another.
-const version = 1;
+/// What `save` begins with. Another form begins with another: 1 was that of version 0.1, without QUIC's version.
+const form = 2;
 
 pub const Options = struct {
     /// How many there are in all. Past it the oldest goes. Each has some 550 bytes.
@@ -26,10 +28,18 @@ pub const Options = struct {
 const Entry = struct {
     /// Null where the place is free.
     server: ?IpAddress = null,
+    /// The version of the connection it came on.
+    version: wire.SpokenVersion = .v1,
     /// Which was put in later.
     order: u64 = 0,
     len: usize = 0,
     bytes: [max_len]u8 = undefined,
+
+    /// Whether it is for an attempt at `server` in `version`.
+    fn isFor(entry: *const Entry, server: *const IpAddress, version: wire.SpokenVersion) bool {
+        const theirs = if (entry.server) |*theirs| theirs else return false;
+        return entry.version == version and theirs.eql(server);
+    }
 };
 
 const Table = struct {
@@ -54,13 +64,13 @@ const Table = struct {
         return if (many >= each) own else any;
     }
 
-    fn put(table: *Table, server: *const IpAddress, token: []const u8) void {
+    fn put(table: *Table, server: *const IpAddress, version: wire.SpokenVersion, token: []const u8) void {
         for (table.entries) |*entry| {
-            const is_theirs = if (entry.server) |*theirs| theirs.eql(server) else false;
-            if (is_theirs and std.mem.eql(u8, entry.bytes[0..entry.len], token)) return;
+            if (entry.isFor(server, version) and std.mem.eql(u8, entry.bytes[0..entry.len], token)) return;
         }
         const place = table.placeFor(server) orelse return;
         place.server = server.*;
+        place.version = version;
         place.order = table.next;
         place.len = token.len;
         @memcpy(place.bytes[0..token.len], token);
@@ -86,23 +96,23 @@ pub fn deinit(tokens: *Tokens, gpa: Allocator) void {
     tokens.* = undefined;
 }
 
-/// Keeps a token of the server that was dialled at `server`. An endpoint does so for its connections. One that is too long
-/// or here already is passed over.
-pub fn put(tokens: *Tokens, io: Io, server: *const IpAddress, token: []const u8) void {
+/// Keeps a token of the server that was dialled at `server`, from a connection that came to `version`. An endpoint does so
+/// for its connections. One that is too long or here already is passed over.
+pub fn put(tokens: *Tokens, io: Io, server: *const IpAddress, version: wire.SpokenVersion, token: []const u8) void {
     if (token.len == 0 or token.len > max_len) return;
     var guard = tokens.table.acquireUncancelable(io);
     defer guard.deinit(io);
-    guard.value().put(server, token);
+    guard.value().put(server, version, token);
 }
 
-/// Takes the newest token of a server out, copied to `into`. Null where there is none.
-pub fn take(tokens: *Tokens, io: Io, server: *const IpAddress, into: *[max_len]u8) ?[]const u8 {
+/// Takes the newest token of a server out that is good for a connection that begins in `version`, copied to `into`. Null where
+/// there is none.
+pub fn take(tokens: *Tokens, io: Io, server: *const IpAddress, version: wire.SpokenVersion, into: *[max_len]u8) ?[]const u8 {
     var guard = tokens.table.acquireUncancelable(io);
     defer guard.deinit(io);
     var newest: ?*Entry = null;
     for (guard.value().entries) |*entry| {
-        const is_theirs = if (entry.server) |*theirs| theirs.eql(server) else false;
-        if (is_theirs and (newest == null or entry.order > newest.?.order)) newest = entry;
+        if (entry.isFor(server, version) and (newest == null or entry.order > newest.?.order)) newest = entry;
     }
     const entry = newest orelse return null;
     entry.server = null;
@@ -124,7 +134,7 @@ pub fn save(tokens: *Tokens, io: Io, w: *Io.Writer) Io.Writer.Error!void {
     var guard = tokens.table.acquireUncancelable(io);
     defer guard.deinit(io);
     const table = guard.value();
-    try w.writeByte(version);
+    try w.writeByte(form);
     // The oldest first, so that they come back in their order.
     var after: ?u64 = null;
     while (nextOf(table, after)) |entry| {
@@ -141,6 +151,7 @@ pub fn save(tokens: *Tokens, io: Io, w: *Io.Writer) Io.Writer.Error!void {
                 try w.writeInt(u16, ip.port, .big);
             },
         }
+        try w.writeInt(u32, @backingInt(entry.version.number()), .big);
         try w.writeInt(u16, @intCast(entry.len), .big); // safe: at most `max_len`
         try w.writeAll(entry.bytes[0..entry.len]);
     }
@@ -176,16 +187,18 @@ pub fn load(tokens: *Tokens, io: Io, bytes: []const u8) LoadError!void {
 }
 
 fn readAll(r: *Io.Reader, into: ?*Table) (Io.Reader.Error || LoadError)!void {
-    if (try r.takeByte() != version) return error.InvalidTokens;
+    if (try r.takeByte() != form) return error.InvalidTokens;
     while (r.bufferedLen() > 0) {
         const server: IpAddress = switch (try r.takeByte()) {
             4 => .{ .ip4 = .{ .bytes = (try r.takeArray(4)).*, .port = try r.takeInt(u16, .big) } },
             6 => .{ .ip6 = .{ .bytes = (try r.takeArray(16)).*, .port = try r.takeInt(u16, .big) } },
             else => return error.InvalidTokens,
         };
+        const number: wire.Version = @fromBackingInt(try r.takeInt(u32, .big));
+        const version = number.spoken() orelse return error.InvalidTokens;
         const len = try r.takeInt(u16, .big);
         if (len == 0 or len > max_len) return error.InvalidTokens;
         const token = try r.take(len);
-        if (into) |table| table.put(&server, token);
+        if (into) |table| table.put(&server, version, token);
     }
 }

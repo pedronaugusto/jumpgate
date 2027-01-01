@@ -37,6 +37,9 @@ pub const PeerError = wire.frame.Error || wire.Parameters.Error || wire.packet.R
     HandshakeMessageForbidden,
     /// The server took early data and allows less than its client remembered (RFC 9000 §7.4.1).
     LimitsLowered,
+    /// What the peer says of its versions is not what its packets say, or a list of a server's versions led this end to one
+    /// it would not have taken had it known them all (RFC 9368 §4).
+    VersionMismatch,
     /// The handshake failed. The TLS alert says how.
     HandshakeFailed,
 };
@@ -77,6 +80,7 @@ pub fn codeOf(err: Error, alert: ?u8) Code {
         error.ServerOnlyParameter,
         error.MissingConnectionId,
         error.PreferredAddressWithoutId,
+        error.ChosenVersionNotListed,
         error.ConnectionIdTooLong,
         error.DuplicateParameter,
         error.WrongLength,
@@ -93,6 +97,7 @@ pub fn codeOf(err: Error, alert: ?u8) Code {
         error.CryptoBufferExceeded => .crypto_buffer_exceeded,
         error.TooManyConnectionIds => .connection_id_limit_error,
         error.KeyUpdateRefused => .key_update_error,
+        error.VersionMismatch => .version_negotiation_error,
         error.HandshakeFailed => if (alert) |description| .fromAlert(description) else .internal_error,
         error.OutOfMemory => .internal_error,
         error.CipherWornOut => .aead_limit_reached,

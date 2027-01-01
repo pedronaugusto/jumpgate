@@ -206,6 +206,13 @@ pub fn info(connection: Connection, io: Io) Handshaking.Info {
     return machineOf(&guard).info() orelse aegis.assert.never("the program asks once the handshake is done");
 }
 
+/// The version of QUIC the connection goes on in. Before the handshake is done it may still change.
+pub fn version(connection: Connection, io: Io) wire.SpokenVersion {
+    var guard = connection.link.core.acquireUncancelable(io);
+    defer guard.deinit(io);
+    return machineOf(&guard).version();
+}
+
 /// The peer's own certificate, DER, where the options said `keep_peer_leaf`. Its key signed the handshake, and its chain
 /// passed what the options asked for: with `verify = .none` nothing checked it, and anybody may have made it. Null for a peer
 /// that proved none: a raw public key, a resumed session, a client without one. Lent until `deinit`.

@@ -26,6 +26,7 @@ const Setup = struct {
     siblings: u8 = 1,
     common: ?*Common = null,
     is_dealing: bool = false,
+    versions: wire.VersionOrder = .default,
     limits: Dispatch.Limits = .{},
 };
 
@@ -39,6 +40,7 @@ fn makeOne(dispatch: *Dispatch, setup: *const Setup) void {
         .common = setup.common,
         .is_dealing = setup.is_dealing,
         .is_serving = true,
+        .versions = setup.versions,
         .limits = setup.limits,
     });
 }
@@ -300,7 +302,7 @@ test "a token is believed once, whichever endpoint of the port it is brought to"
     defer two.deinit();
     var room: Dispatch.Room = undefined;
     var tokens: [2][Dispatch.token_len]u8 = undefined;
-    for (&tokens) |*bytes| two.each[0].addressToken(start, &here, bytes);
+    for (&tokens) |*bytes| two.each[0].addressToken(start, &here, .v1, bytes);
     var entries: [2]Dispatch.Entry = @splat(.{});
     var first: Hello = try .to(&try .init(&@as([12]u8, @splat(1))), &tokens[0]);
     const arrival = route(&two.each[1], &first.bytes, &room).new;
@@ -367,14 +369,14 @@ test "what is not QUIC's is the program's" {
     try std.testing.expect(route(&dispatch, &.{}, &room) == .foreign);
 }
 
-test "another version is answered with the one spoken here, but only to a full datagram" {
+test "another version is answered with those spoken here, but only to a full datagram" {
     var dispatch: Dispatch = undefined;
     make(&dispatch, .{});
     defer dispatch.deinit(gpa);
     var room: Dispatch.Room = undefined;
     var datagram: [1200]u8 = @splat(0);
     // Ids of the most bytes any version has: 255.
-    datagram[0..6].* = .{ 0xc0, 0x6b, 0x33, 0x43, 0xcf, 255 };
+    datagram[0..6].* = .{ 0xc0, 0x01, 0x02, 0x03, 0x04, 255 };
     @memset(datagram[6..][0..255], 0xdd);
     datagram[261] = 255;
     @memset(datagram[262..][0..255], 0xee);
@@ -384,7 +386,27 @@ test "another version is answered with the one spoken here, but only to a full d
     try expect.equal(wire.Version.negotiation, long.version);
     try expect.equalSlices(u8, datagram[262..][0..255], long.destination);
     try expect.equalSlices(u8, datagram[6..][0..255], long.source);
-    try expect.equalSlices(u8, &.{ 0, 0, 0, 1 }, long.rest);
+    try expect.equalSlices(u8, "\x00\x00\x00\x01\x6b\x33\x43\xcf", long.rest);
+}
+
+test "a version clients are not permitted is answered as an unknown one, and a connection begun here may be in it" {
+    var dispatch: Dispatch = undefined;
+    makeOne(&dispatch, &.{ .versions = try .init(&.{.v2}) });
+    defer dispatch.deinit(gpa);
+    var room: Dispatch.Room = undefined;
+    var old: Hello = try .init(0xaa);
+    const answer = route(&dispatch, &old.bytes, &room).answer;
+    try expect.equalSlices(u8, "\x6b\x33\x43\xcf", (try wire.invariant.parse(answer)).long.rest);
+    try expect.equal(@as(u32, 0), dispatch.connections);
+    const destination: ConnectionId = try .init("original");
+    var new: Hello = try .write(&.{ .initial = .{ .version = .v2, .destination = destination, .source = try .init("client") } });
+    try expect.equal(wire.SpokenVersion.v2, route(&dispatch, &new.bytes, &room).new.version);
+    // This end asked a server of version 1, and that answers.
+    var entry: Dispatch.Entry = .{};
+    const id = try dispatch.assign(gpa, &entry);
+    defer dispatch.forget(&entry);
+    var answered: Hello = try .write(&.{ .initial = .{ .destination = id, .source = destination } });
+    try expect.equal(&entry, route(&dispatch, &answered.bytes, &room).known);
 }
 
 test "no client begins with a small datagram, a short id, or anything but an Initial packet" {
@@ -640,7 +662,7 @@ test "a token of an earlier connection proves its address once" {
     defer dispatch.deinit(gpa);
     var room: Dispatch.Room = undefined;
     var tokens: [2][Dispatch.token_len]u8 = undefined;
-    for (&tokens) |*bytes| dispatch.addressToken(start, &here, bytes);
+    for (&tokens) |*bytes| dispatch.addressToken(start, &here, .v1, bytes);
     var entries: [2]Dispatch.Entry = @splat(.{});
     defer for (&entries) |*entry| dispatch.forget(entry);
     for (&tokens, &entries, 0..) |*bytes, *entry, i| {
@@ -661,6 +683,23 @@ test "a token of an earlier connection proves its address once" {
         try std.testing.expect(route(&dispatch, &hello.bytes, &room) == .answer);
     }
     try expect.equal(@as(u64, 2), dispatch.counts.retried);
+}
+
+test "a token of a connection of another version proves nothing" {
+    var dispatch: Dispatch = undefined;
+    make(&dispatch, .{});
+    defer dispatch.deinit(gpa);
+    var room: Dispatch.Room = undefined;
+    const destination: ConnectionId = try .init("original");
+    for (std.enums.values(wire.SpokenVersion)) |given| {
+        var bytes: [Dispatch.token_len]u8 = undefined;
+        dispatch.addressToken(start, &here, given, &bytes);
+        for (std.enums.values(wire.SpokenVersion)) |brought_in| {
+            var hello: Hello = try .write(&.{ .initial = .{ .version = brought_in, .destination = destination, .source = .empty, .token = &bytes } });
+            const arrival = route(&dispatch, &hello.bytes, &room).new;
+            try expect.equal(given == brought_in, arrival.is_proven);
+        }
+    }
 }
 
 /// What a client sends after a Retry.
@@ -771,6 +810,28 @@ test "a real client hears why it is refused" {
     try expect.equalSlices(u8, "the match has begun", pair.client.closeReason());
 }
 
+test "a real client of version 2 follows the Retry, and hears why it is refused" {
+    var client = Pair.settings(1);
+    client.versions = try .init(&.{.v2});
+    var pair: Pair = undefined;
+    try pair.init(.{ .client = client });
+    defer pair.deinit();
+    var dispatch: Dispatch = undefined;
+    make(&dispatch, .{ .unproven = 0 });
+    defer dispatch.deinit(gpa);
+    var room: Dispatch.Room = undefined;
+    var buffer: [Connection.max_datagram_size]u8 = undefined;
+    const answer = dispatch.route(pair.now, &here, pair.client.send(pair.now, &buffer).?.bytes, &room).answer;
+    pair.bring(.client, room[0..answer.len]);
+    const again = pair.client.send(pair.now, &buffer).?.bytes;
+    const arrival = dispatch.route(pair.now, &here, again, &room).new;
+    try std.testing.expect(arrival.is_proven and arrival.version == .v2);
+    const no = dispatch.refuse(&arrival, .connection_refused, "the match has begun", &room);
+    pair.bring(.client, room[0..no.len]);
+    try expect.equal(wire.Code.connection_refused, pair.heard(.client, .closed).?.closed.peer.transport.code);
+    try expect.equalSlices(u8, "the match has begun", pair.client.closeReason());
+}
+
 test "whatever comes, sorting ends, keeps nothing and answers with less" {
     try shakedown.check(gpa, {}, anyBytes, .{ .cases = 5000 });
 }
@@ -783,7 +844,8 @@ fn anyBytes(_: void, case: *shakedown.Case) !void {
     const examples = [_][]const u8{
         "\xc0\x00\x00\x00\x01\x08original\x06client\x00\x40\x20",
         "\xf0\x00\x00\x00\x01\x08original\x06client\x00",
-        "\xc0\x6b\x33\x43\xcf\x01a\x01b",
+        "\xc0\x01\x02\x03\x04\x01a\x01b",
+        "\xd0\x6b\x33\x43\xcf\x08original\x06client\x00\x40\x20",
         "\xd0\x00\x00\x00\x01\x08original\x06client\x40\x20",
         "\x41\x01abcdefg and the rest of a packet",
     };

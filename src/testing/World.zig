@@ -41,6 +41,7 @@ pub const Setup = struct {
     /// What each side has of earlier connections, or for later ones. It outlasts the world.
     cache: ?*cloak.tls.SessionCache = null,
     tickets: ?*cloak.tls.TicketKeys = null,
+    tickets_v2: ?*cloak.tls.TicketKeys = null,
     /// Whether the client may send before the handshake is done, and by what the server takes that.
     is_early: bool = false,
     early: ?options_of.EarlyData = null,
@@ -192,6 +193,7 @@ pub fn connecting(world: *World) options_of.Connect {
 pub fn accepting(world: *World) options_of.Accept {
     return .{
         .tls = .{ .credentials = &world.credentials, .alpn = &protocols, .tickets = world.setup.tickets },
+        .tickets_v2 = world.setup.tickets_v2,
         .early = world.setup.early,
     };
 }

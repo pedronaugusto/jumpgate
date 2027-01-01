@@ -312,7 +312,7 @@ pub const Core = struct {
             .confirmed => core.wakeAll(io, .confirmed),
             .token => if (core.tokens) |*kept| {
                 const token = machine.newToken() orelse aegis.assert.never("the server gave one just now");
-                kept.store.put(io, &kept.server, token);
+                kept.store.put(io, &kept.server, machine.version(), token);
             },
             .closed => |ending| {
                 core.ending = ending;
@@ -556,7 +556,7 @@ pub fn tell(link: *Link, io: Io, now: Instant, dispatch: *Dispatch) Allocator.Er
     dispatch.settle(&link.entry);
     if (machine.wantsToken()) {
         var token: [Dispatch.token_len]u8 = undefined;
-        dispatch.addressToken(now, machine.peerAddress(), &token);
+        dispatch.addressToken(now, machine.peerAddress(), machine.version(), &token);
         machine.giveToken(&token);
     }
     if (is_new_peer_id) try dispatch.watch(link.gpa, &link.entry, machine.peerResetToken());
@@ -648,6 +648,17 @@ pub fn hasNoRoute(link: *Link, io: Io) bool {
     defer guard.deinit(io);
     const ending = guard.value().ending orelse return false;
     return ending == .no_route;
+}
+
+/// The version the server said it speaks, where the connection ended for that.
+pub fn otherVersion(link: *Link, io: Io) ?wire.SpokenVersion {
+    var guard = link.core.acquireUncancelable(io);
+    defer guard.deinit(io);
+    const ending = guard.value().ending orelse return null;
+    return switch (ending) {
+        .other_version => |version| version,
+        else => null,
+    };
 }
 
 /// Does what time brings about, and writes what the connection has to send to `batch`.

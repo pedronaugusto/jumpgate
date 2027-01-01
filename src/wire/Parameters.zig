@@ -1,4 +1,5 @@
-//! Transport parameters (RFC 9000 §18, and `max_datagram_frame_size` of RFC 9221 §3): what each end tells the other
+//! Transport parameters (RFC 9000 §18, `max_datagram_frame_size` of RFC 9221 §3 and `version_information` of
+//! RFC 9368 §3): what each end tells the other
 //! about itself, once, inside the TLS handshake. A field left as it is here is not sent, as it is what the peer takes
 //! an absent one for. Parameters this package does not know are passed over.
 const std = @import("std");
@@ -9,6 +10,7 @@ const Code = @import("code.zig").Code;
 const ConnectionId = @import("ConnectionId.zig");
 const ResetToken = @import("ResetToken.zig");
 const stream = @import("stream.zig");
+const version = @import("version.zig");
 const ack = @import("ack.zig");
 const Io = std.Io;
 
@@ -49,6 +51,54 @@ disable_active_migration: bool = false,
 active_connection_id_limit: ConnectionIdLimit = .literal(2),
 /// The largest DATAGRAM frame the sender takes, its type and length counted; 0 where it takes none.
 max_datagram_frame_size: u62 = 0,
+/// The version the sender chose, and those it speaks. Null from one that does not say.
+version_information: ?VersionInformation = null,
+
+/// What an end says of its versions (RFC 9368 §3).
+pub const VersionInformation = struct {
+    /// The version the sender uses. It may be one that is not spoken here.
+    chosen: version.Version,
+    /// Of the versions the sender lists those spoken here, in its order.
+    available: version.Order = .{},
+    /// One it lists that is not spoken here: the chosen one where it is among them, and else the first.
+    other: ?version.Version = null,
+
+    /// The parameter's number.
+    pub const id: u62 = @backingInt(Id.version_information);
+    /// The most bytes `write` takes.
+    const max_len = (1 + version.Order.max + 1) * @sizeOf(u32);
+
+    fn read(cursor: *Cursor) Error!VersionInformation {
+        if (cursor.rest.len < @sizeOf(u32) or cursor.rest.len % @sizeOf(u32) != 0) return error.WrongLength;
+        var information: VersionInformation = .{ .chosen = try readVersion(cursor) };
+        while (!cursor.isEmpty()) {
+            const listed = try readVersion(cursor);
+            // One that stands there twice counts where it stood first.
+            if (listed.spoken()) |spoken| {
+                _ = information.available.add(spoken);
+            } else if (information.other == null or listed == information.chosen) information.other = listed;
+        }
+        return information;
+    }
+
+    fn readVersion(cursor: *Cursor) Error!version.Version {
+        const listed: version.Version = @fromBackingInt(try cursor.int(u32));
+        // 0 is no version, and refused wherever it stands (§4).
+        return if (listed == .negotiation) error.OutOfRange else listed;
+    }
+
+    fn write(information: *const VersionInformation, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeInt(u32, @backingInt(information.chosen), .big);
+        for (information.available.slice()) |spoken| try w.writeInt(u32, @backingInt(spoken.number()), .big);
+        if (information.other) |other| try w.writeInt(u32, @backingInt(other), .big);
+    }
+
+    /// Whether the chosen version is one of those listed.
+    fn isChosenListed(information: *const VersionInformation) bool {
+        if (information.chosen.spoken()) |spoken| return information.available.contains(spoken);
+        return information.other == information.chosen;
+    }
+};
 
 /// A server's other address, with a connection id to use there.
 pub const PreferredAddress = struct {
@@ -86,7 +136,7 @@ pub const PreferredAddress = struct {
 };
 
 /// What a client keeps of a server's parameters for the early data of a later connection (§7.4.1), and a server of its own
-/// in the ticket. The ids, the token, the other address and what is said of ACKs hold for one connection alone.
+/// in the ticket. The ids, the token, the other address, the versions and what is said of ACKs hold for one connection alone.
 pub fn remembered(parameters: *const Parameters) Parameters {
     var kept = parameters.*;
     // `write` and `read` ask for these two.
@@ -96,6 +146,7 @@ pub fn remembered(parameters: *const Parameters) Parameters {
     kept.retry_source_connection_id = null;
     kept.stateless_reset_token = null;
     kept.preferred_address = null;
+    kept.version_information = null;
     kept.ack_delay_exponent = absent.ack_delay_exponent;
     kept.max_ack_delay = absent.max_ack_delay;
     return kept;
@@ -124,6 +175,8 @@ pub const Invalid = error{
     MissingConnectionId,
     /// A preferred address with an id of no bytes, or from a server whose own id has none.
     PreferredAddressWithoutId,
+    /// A client whose chosen version is not among those it lists (RFC 9368 §4).
+    ChosenVersionNotListed,
 };
 
 /// Why parameters are refused. Each closes the connection, with the code `codeOf` gives.
@@ -139,7 +192,7 @@ pub const Error = Invalid || Cursor.Error || ConnectionId.Error || error{
 /// The code a connection closes with: one for all of them (§7.4).
 pub fn codeOf(err: Error) Code {
     return switch (err) {
-        error.ServerOnlyParameter, error.MissingConnectionId, error.PreferredAddressWithoutId => .transport_parameter_error,
+        error.ServerOnlyParameter, error.MissingConnectionId, error.PreferredAddressWithoutId, error.ChosenVersionNotListed => .transport_parameter_error,
         error.Truncated, error.ConnectionIdTooLong, error.DuplicateParameter => .transport_parameter_error,
         error.WrongLength, error.OutOfRange => .transport_parameter_error,
     };
@@ -164,6 +217,7 @@ const Id = enum(u62) {
     active_connection_id_limit = 0x0e,
     initial_source_connection_id = 0x0f,
     retry_source_connection_id = 0x10,
+    version_information = 0x11,
     max_datagram_frame_size = 0x20,
     _,
 };
@@ -210,7 +264,7 @@ pub fn write(parameters: *const Parameters, w: *Io.Writer, sender: stream.Role) 
 const max_value_len = 4 + 2 + 16 + 2 + 1 + ConnectionId.max_len + ResetToken.len;
 
 /// The most bytes `write` takes: for each parameter its id, the length of its value and the value.
-pub const max_encoded_len = std.enums.values(Id).len * (1 + 1) + max_value_len + 3 * ConnectionId.max_len + ResetToken.len + 12 * varint.max_len;
+pub const max_encoded_len = std.enums.values(Id).len * (1 + 1) + max_value_len + 3 * ConnectionId.max_len + ResetToken.len + VersionInformation.max_len + 12 * varint.max_len;
 
 fn check(parameters: *const Parameters, sender: stream.Role) Invalid!void {
     const own = if (parameters.initial_source_connection_id) |*id| id else return error.MissingConnectionId;
@@ -220,6 +274,8 @@ fn check(parameters: *const Parameters, sender: stream.Role) Invalid!void {
             if (parameters.retry_source_connection_id != null) return error.ServerOnlyParameter;
             if (parameters.stateless_reset_token != null) return error.ServerOnlyParameter;
             if (parameters.preferred_address != null) return error.ServerOnlyParameter;
+            const information = if (parameters.version_information) |*information| information else return;
+            if (!information.isChosenListed()) return error.ChosenVersionNotListed;
         },
         .server => {
             if (parameters.original_destination_connection_id == null) return error.MissingConnectionId;
@@ -249,6 +305,7 @@ fn readValue(parameters: *Parameters, id: Id, value: *Cursor) Error!void {
         .active_connection_id_limit => parameters.active_connection_id_limit = try .init(try readNumber(value)),
         .initial_source_connection_id => parameters.initial_source_connection_id = try readId(value),
         .retry_source_connection_id => parameters.retry_source_connection_id = try readId(value),
+        .version_information => parameters.version_information = try .read(value),
         .max_datagram_frame_size => parameters.max_datagram_frame_size = try readNumber(value),
         _ => {},
     }
@@ -283,6 +340,11 @@ fn writeValue(parameters: *const Parameters, id: Id, w: *Io.Writer) Io.Writer.Er
         .active_connection_id_limit => return writeNumber(w, parameters.active_connection_id_limit.widen(u62), absent.active_connection_id_limit.widen(u62)),
         .initial_source_connection_id => return writeId(w, parameters.initial_source_connection_id),
         .retry_source_connection_id => return writeId(w, parameters.retry_source_connection_id),
+        .version_information => {
+            const information = if (parameters.version_information) |*information| information else return false;
+            try information.write(w);
+            return true;
+        },
         .max_datagram_frame_size => return writeNumber(w, parameters.max_datagram_frame_size, 0),
         _ => return false,
     }

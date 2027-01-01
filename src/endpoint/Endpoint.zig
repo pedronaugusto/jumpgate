@@ -88,6 +88,8 @@ pub fn localAddress(endpoint: Endpoint) IpAddress {
 /// of the first datagrams alone, and can be a matter of a second, as while the machine changes its network: a client whose
 /// server has no other address waits a moment and tries again. Once one has gone a refusal is a lost datagram.
 ///
+/// Where the server does not speak the first of `Connect.versions`, and says so, this begins once more in another of them.
+///
 /// With `early` in the options, and a session of an earlier connection, it returns at once: streams opened with the word go
 /// with the first packets, and the handshake goes on aside. `Connection.ending` says `no_route` then where there is no way.
 pub fn connect(endpoint: Endpoint, io: Io, address: *const IpAddress, options: options_of.Connect) ConnectError!Connection {

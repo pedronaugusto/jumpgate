@@ -20,6 +20,8 @@ pub const Code = enum(u62) {
     key_update_error = 0x0e,
     aead_limit_reached = 0x0f,
     no_viable_path = 0x10,
+    /// RFC 9368: what the two ends say of their versions does not fit the versions they used.
+    version_negotiation_error = 0x11,
     _,
 
     /// CRYPTO_ERROR: the handshake failed with this TLS alert (RFC 9001 §4.8).

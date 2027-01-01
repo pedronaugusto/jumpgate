@@ -70,7 +70,7 @@ fn checkReset(state: *State, datagram: []const u8) void {
 fn receiveSealed(state: *State, sealed: *const Sealed, arrival: *const Arrival) Fault.Error!Outcome {
     if (!isForUs(state, sealed, arrival.len)) return .dropped;
     const space = sealed.type.space();
-    switch (readiness(state, sealed.type)) {
+    switch (readiness(state, sealed)) {
         .now => {},
         .later => {
             try state.keepForLater(sealed.bytes, arrival.*);
@@ -79,6 +79,7 @@ fn receiveSealed(state: *State, sealed: *const Sealed, arrival: *const Arrival) 
         .never => return .dropped,
     }
     const acks = state.acks.getPtr(space);
+    if (sealed.type == .initial) listen(state, sealed);
     const keep = state.probeTimeout().saturatingMul(Keyring.kept_timeouts);
     const opened = try state.keyring.open(state.now, sealed, acks.largest(), keep) orelse return .dropped;
     if (acks.isDuplicate(opened.number)) {
@@ -87,6 +88,7 @@ fn receiveSealed(state: *State, sealed: *const Sealed, arrival: *const Arrival) 
     }
     try opened.unmasked.checkReserved();
     noteSource(state, sealed);
+    noteVersion(state, sealed);
     // Only the client has the Handshake keys, and it has them from an address that is its own (§8.1).
     if (state.role == .server and sealed.type == .handshake) {
         state.path.is_validated = true;
@@ -111,15 +113,29 @@ fn receiveSealed(state: *State, sealed: *const Sealed, arrival: *const Arrival) 
     return .opened;
 }
 
-fn readiness(state: *const State, kind: wire.packet.Type) Readiness {
-    return switch (kind) {
-        .initial => if (state.keyring.canRead(.initial)) .now else .never,
-        .handshake => if (state.keyring.canRead(.handshake)) .now else if (state.is_confirmed) .never else .later,
+fn readiness(state: *const State, sealed: *const Sealed) Readiness {
+    const keyring = &state.keyring;
+    return switch (sealed.type) {
+        // A server that goes over to another version still reads the one its client began in, until that has heard of it.
+        .initial => if (state.role == .server)
+            if (keyring.canReadInitial(versionOf(sealed))) .now else .never
+        else if (keyring.canRead(.initial) and state.handshaking.admits(keyring, versionOf(sealed))) .now else .never,
+        // All but the first flight is in the version that was settled (RFC 9369 §4.1).
+        .handshake => if (!state.handshaking.admits(keyring, versionOf(sealed)))
+            .never
+        else if (keyring.canRead(.handshake)) .now else if (state.is_confirmed) .never else .later,
         // They wait until the client has proven itself, though a server has their keys before (RFC 9001 §5.7).
         .one_rtt => if (state.agreed != null) .now else .later,
-        // They may overtake the hello that says what they are sealed with, and only then.
-        .zero_rtt => if (state.keyring.canReadEarly()) .now else if (state.handshaking.awaitsEarly()) .later else .never,
+        // They may overtake the hello that says what they are sealed with, and only then. They stay in the version the client
+        // began in.
+        .zero_rtt => if (versionOf(sealed) != keyring.original)
+            .never
+        else if (keyring.canReadEarly()) .now else if (state.handshaking.awaitsEarly()) .later else .never,
     };
+}
+
+fn versionOf(sealed: *const Sealed) wire.SpokenVersion {
+    return sealed.version orelse aegis.assert.never("a long header says its version");
 }
 
 /// Whether the packet can be this connection's, by what stands in the clear.
@@ -134,9 +150,8 @@ fn isForUs(state: *const State, sealed: *const Sealed, datagram_len: usize) bool
     if (state.peer_source) |*source| if (!sealed.source.eql(source)) return false;
     if (sealed.destination.eql(&state.local_id)) return true;
     // Until the client has heard from the server it sends to the id it chose, or to the Retry's.
-    const chosen = if (state.retry) |*retry| retry else &state.original;
     const is_first_flight = sealed.type == .initial or sealed.type == .zero_rtt;
-    return state.role == .server and is_first_flight and sealed.destination.eql(chosen);
+    return state.role == .server and is_first_flight and sealed.destination.eql(state.firstId());
 }
 
 /// The number of the id of this end's that a 1-RTT packet came to.
@@ -149,6 +164,21 @@ fn noteSource(state: *State, sealed: *const Sealed) void {
     if (sealed.type == .one_rtt or state.peer_source != null) return;
     state.peer_source = sealed.source;
     state.ids.setFirst(sealed.source);
+}
+
+/// Makes the keys for a first packet of the server's in another version than this end, a client, began in.
+fn listen(state: *State, sealed: *const Sealed) void {
+    const version = versionOf(sealed);
+    if (!state.keyring.canReadInitial(version)) state.keyring.listen(state.role, version, state.firstId());
+}
+
+/// A client goes over to the version of the server's first packet that is not in the one it began in (RFC 9369 §4.1).
+fn noteVersion(state: *State, sealed: *const Sealed) void {
+    if (state.role == .server or sealed.type != .initial) return;
+    const version = versionOf(sealed);
+    if (version == state.keyring.version) return;
+    state.keyring.goOver(.client, version, state.firstId());
+    state.handshaking.is_settled = true;
 }
 
 /// What a packet may have set in motion: the handshake, and with its keys the packets that came too soon.
@@ -258,9 +288,9 @@ fn receiveAck(state: *State, space: Space, ack: *const wire.ack.Ack, arrival: *c
 fn receiveRetry(state: *State, retry: *const wire.packet.Retry) Fault.Error!Outcome {
     if (state.role == .server or state.retry != null or state.peer_source != null) return .dropped;
     if (!retry.destination.eql(&state.local_id) or retry.source.eql(&state.original)) return .dropped;
-    if (retry.token.len > State.max_token) return .dropped;
-    const expected = cloak.tls.quic.retry.tag(.v1, state.original.slice(), retry.covered) catch |err| switch (err) {
-        error.InvalidConnectionId => aegis.assert.never("an id of version 1 has 20 bytes at most"),
+    if (retry.token.len > State.max_token or retry.version != state.keyring.original) return .dropped;
+    const expected = cloak.tls.quic.retry.tag(Keyring.ciphersOf(retry.version), state.original.slice(), retry.covered) catch |err| switch (err) {
+        error.InvalidConnectionId => aegis.assert.never("an id has 20 bytes at most in both versions"),
     };
     if (!aegis.secret.equal(wire.packet.tag_len, &expected, retry.tag).declassify("a Retry with a bad tag is dropped")) return .dropped;
     // It takes the place of an earlier connection's (§8.1.3).
@@ -268,7 +298,7 @@ fn receiveRetry(state: *State, retry: *const wire.packet.Retry) Fault.Error!Outc
     state.token.appendSlice(retry.token) catch aegis.assert.never("the token's length was checked, and there is one Retry");
     state.retry = retry.source;
     state.ids.setFirst(retry.source);
-    state.keyring.installInitial(.client, &retry.source);
+    state.keyring.installInitial(.client, retry.version, &retry.source);
     // The hello goes again, in packets whose numbers go on (§17.2.5.3).
     state.recovery.discard(state.gpa, state.now, .initial);
     try state.handshaking.restart(state.gpa, .initial);
@@ -277,14 +307,20 @@ fn receiveRetry(state: *State, retry: *const wire.packet.Retry) Fault.Error!Outc
     return .opened;
 }
 
-/// The server does not speak version 1. A packet that names it is a mistake or a lie, and one after another packet of
-/// the server's comes too late (§6.2).
+/// The server does not speak the version this end began in. A packet that names it is a mistake or a lie, and one after
+/// another packet of the server's comes too late (§6.2). An attempt that such a packet led to takes no other (RFC 9368 §4).
 fn receiveNegotiation(state: *State, negotiation: *const wire.invariant.Negotiation) Outcome {
     if (state.role == .server or state.peer_source != null or state.retry != null) return .dropped;
     if (!std.mem.eql(u8, negotiation.destination, state.local_id.slice())) return .dropped;
     if (!std.mem.eql(u8, negotiation.source, state.original.slice())) return .dropped;
-    if (negotiation.versions.contains(.v1)) return .dropped;
-    state.lifetime.end(.no_common_version);
+    const versions = &state.handshaking.versions;
+    if (versions.is_second or negotiation.versions.contains(versions.original.number())) return .dropped;
+    var offered: wire.VersionOrder = .{};
+    var listed = negotiation.versions;
+    while (listed.next()) |version| if (version.spoken()) |spoken| {
+        _ = offered.add(spoken);
+    };
+    state.lifetime.end(if (versions.own.choose(&offered)) |version| .{ .other_version = version } else .no_common_version);
     state.endDatagrams();
     return .opened;
 }

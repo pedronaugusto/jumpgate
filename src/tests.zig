@@ -31,6 +31,7 @@ test {
     _ = @import("connection/prefer_test.zig");
     _ = @import("connection/resume_test.zig");
     _ = @import("connection/token_test.zig");
+    _ = @import("connection/version_test.zig");
     _ = @import("dispatch/token_test.zig");
     _ = @import("dispatch/Dispatch_test.zig");
     _ = @import("endpoint/control_test.zig");
@@ -48,6 +49,7 @@ test {
     _ = @import("endpoint/resume_test.zig");
     _ = @import("endpoint/return_test.zig");
     _ = @import("endpoint/tokens_test.zig");
+    _ = @import("endpoint/version_test.zig");
     _ = @import("endpoint/system_test.zig");
     _ = @import("endpoint/interop_test.zig");
 }

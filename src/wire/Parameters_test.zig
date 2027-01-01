@@ -4,6 +4,8 @@ const Parameters = @import("Parameters.zig");
 const ConnectionId = @import("ConnectionId.zig");
 const Code = @import("code.zig").Code;
 const Role = @import("stream.zig").Role;
+const Version = @import("version.zig").Version;
+const Spoken = @import("version.zig").Spoken;
 const hex = @import("../testing/hex.zig").hex;
 const expect = shakedown.expect;
 const gen = shakedown.gen;
@@ -18,7 +20,7 @@ const preferred = "0d2b" ++ "c000020101bb" ++ "000000000000000000000000000000000
 
 const examples = [_][]const u8{
     client_hello,
-    hex(server_ids ++ "0210" ++ token ++ "0302" ++ "45dc" ++ "0a0104" ++ "0b0119" ++ "0c00" ++ preferred ++ "0e0108" ++ "1000" ++ "2004" ++ "8000ffff"),
+    hex(server_ids ++ "0210" ++ token ++ "0302" ++ "45dc" ++ "0a0104" ++ "0b0119" ++ "0c00" ++ preferred ++ "0e0108" ++ "1000" ++ "2004" ++ "8000ffff" ++ "110c" ++ "6b3343cf" ++ "00000001" ++ "6b3343cf"),
     // An unknown one, twice, with a value that would be no number.
     hex("0f00" ++ "1b0200ff" ++ "1b0200ff"),
 };
@@ -113,6 +115,15 @@ test "each refusal is one of its own, and all close the connection with one code
         .{ error.ServerOnlyParameter, .client, hex("0f00" ++ "0210" ++ token) },
         .{ error.ServerOnlyParameter, .client, hex("0f0101" ++ preferred) },
         .{ error.ServerOnlyParameter, .client, hex("0f00" ++ "1000") },
+        // Versions: no bytes, half a version, no version by number 0, and a client's chosen one that it does not list.
+        .{ error.WrongLength, .client, hex("0f00" ++ "1100") },
+        .{ error.WrongLength, .client, hex("0f00" ++ "1106" ++ "00000001" ++ "0000") },
+        .{ error.OutOfRange, .server, hex(server_ids ++ "1104" ++ "00000000") },
+        .{ error.OutOfRange, .client, hex("0f00" ++ "110c" ++ "00000001" ++ "00000001" ++ "00000000") },
+        .{ error.ChosenVersionNotListed, .client, hex("0f00" ++ "1104" ++ "00000001") },
+        .{ error.ChosenVersionNotListed, .client, hex("0f00" ++ "1108" ++ "00000001" ++ "6b3343cf") },
+        .{ error.ChosenVersionNotListed, .client, hex("0f00" ++ "1108" ++ "00000005" ++ "00000006") },
+        .{ error.DuplicateParameter, .server, hex(server_ids ++ "1104" ++ "00000001" ++ "1104" ++ "00000001") },
         // A server without an id of its own, and an address without one.
         .{ error.PreferredAddressWithoutId, .server, hex("0000" ++ "0f00" ++ preferred) },
         .{ error.PreferredAddressWithoutId, .server, hex(server_ids ++ "0d29" ++ "c000020101bb" ++ "000000000000000000000000000000000000" ++ "00" ++ token) },
@@ -122,6 +133,34 @@ test "each refusal is one of its own, and all close the connection with one code
         try expect.failure(err, Parameters.read(bytes, sender));
         try expect.equal(Code.transport_parameter_error, Parameters.codeOf(err));
     }
+}
+
+test "the versions of a client and of a server are read in their order, unknown ones told apart" {
+    const of_client: Parameters = try .read(hex("0f00" ++ "1118" ++ "00000001" ++ "1a2a3a4a" ++ "6b3343cf" ++ "ff00001d" ++ "00000001" ++ "6b3343cf"), .client);
+    const listed = of_client.version_information.?;
+    try expect.equal(Version.v1, listed.chosen);
+    try expect.equalSlices(Spoken, &.{ .v2, .v1 }, listed.available.slice());
+    try expect.equalDeep(@as(?Version, @fromBackingInt(@as(u32, 0x1a2a3a4a))), listed.other);
+    // A server may list none, and need not list the one it chose.
+    for ([_][]const u8{ hex(server_ids ++ "1104" ++ "6b3343cf"), hex(server_ids ++ "1108" ++ "6b3343cf" ++ "00000001") }, 0..) |bytes, count| {
+        const of_server: Parameters = try .read(bytes, .server);
+        try expect.equal(Version.v2, of_server.version_information.?.chosen);
+        try expect.equal(count, of_server.version_information.?.available.slice().len);
+    }
+    // A client's version nobody here speaks is no refusal by itself, as long as the client lists it.
+    const strange: Parameters = try .read(hex("0f00" ++ "110c" ++ "00000005" ++ "00000006" ++ "00000005"), .client);
+    try expect.equalDeep(@as(?Version, strange.version_information.?.chosen), strange.version_information.?.other);
+}
+
+test "the versions are written as RFC 9368 lays them out" {
+    const said: Parameters = .{
+        .initial_source_connection_id = .empty,
+        .version_information = .{ .chosen = .v1, .available = try .init(&.{ .v2, .v1 }) },
+    };
+    var buffer: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buffer);
+    try said.write(&w, .client);
+    try expect.equalSlices(u8, hex("0f00" ++ "110c" ++ "00000001" ++ "6b3343cf" ++ "00000001"), w.buffered());
 }
 
 test "parameters that break a rule as a whole are not written" {
@@ -160,6 +199,7 @@ test "the longest parameters there are fit the length named for them" {
         .disable_active_migration = true,
         .active_connection_id_limit = .literal(full),
         .max_datagram_frame_size = full,
+        .version_information = .{ .chosen = .v2, .available = try .init(&.{ .v1, .v2 }), .other = @fromBackingInt(@as(u32, 0x0a0a0a0a)) },
     };
     var buffer: [Parameters.max_encoded_len]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
@@ -197,6 +237,7 @@ fn isRemembered(_: void, case: *shakedown.Case) !void {
     try expect.equalDeep(kept, try Parameters.read(w.buffered(), .server));
     // What is one connection's alone is not in it (RFC 9000 §7.4.1).
     try std.testing.expect(kept.preferred_address == null and kept.stateless_reset_token == null and kept.retry_source_connection_id == null);
+    try std.testing.expect(kept.version_information == null);
     try expect.equal(@as(usize, 0), kept.original_destination_connection_id.?.len() + kept.initial_source_connection_id.?.len());
     try expect.equal(@as(u16, 25), kept.max_ack_delay.raw());
     try expect.equal(@as(u8, 3), kept.ack_delay_exponent.raw());
@@ -245,6 +286,11 @@ fn anyParameters(s: *shakedown.Source, sender: Role) !Parameters {
         .disable_active_migration = gen.boolean(s),
         .active_connection_id_limit = .clamp(gen.int(s, u62)),
         .max_datagram_frame_size = gen.int(s, u62),
+    };
+    if (gen.boolean(s)) parameters.version_information = .{
+        .chosen = gen.enumValue(s, Spoken).number(),
+        .available = try .init(if (gen.boolean(s)) &.{ .v1, .v2 } else &.{ .v2, .v1 }),
+        .other = if (gen.boolean(s)) @fromBackingInt(@as(u32, 0x0a1a2a3a)) else null,
     };
     if (sender == .client) return parameters;
     parameters.original_destination_connection_id = try anyId(s, 0);

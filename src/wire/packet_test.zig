@@ -4,6 +4,7 @@ const packet = @import("packet.zig");
 const packet_number = @import("packet/number.zig");
 const ConnectionId = @import("ConnectionId.zig");
 const Code = @import("code.zig").Code;
+const Spoken = @import("version.zig").Spoken;
 const hex = @import("../testing/hex.zig").hex;
 const expect = shakedown.expect;
 const gen = shakedown.gen;
@@ -22,9 +23,23 @@ const retry = hex("ff000000010008f067a5502a4262b5746f6b656e04a265ba2eff4d829058f
 const short_packet = hex("4cfe4189655e5cd55c41f69080575d7999c25a5bfb");
 const short_mask = hex("aefefe7d03");
 
+// RFC 9369 appendix A: the same packets in version 2. Before 1162 bytes stand 16 of the sample here too.
+const initial_header2 = hex("d36b3343cf088394c8f03e5157080000449e00000002");
+const initial_masked2 = hex("d76b3343cf088394c8f03e5157080000449ea0c95e82");
+const initial_mask2 = hex("94a0c95e80");
+const answer_header2 = hex("d16b3343cf0008f067a5502a4262b50040750001");
+const answer_masked2 = hex("dc6b3343cf0008f067a5502a4262b5004075d92f");
+const answer_mask2 = hex("4dd92e91ea");
+const retry2 = hex("cf6b3343cf0008f067a5502a4262b5746f6b656ec8646ce8bfe33952d955543665dcc7b6");
+const short_packet2 = hex("5558b1c60ae7b6b932bc27d786f4bc2bb20f2162ba");
+const short_mask2 = hex("97580e32bf");
+
 /// The least there is of each kind of packet, one after another as far as they may be.
 const examples = [_][]const u8{
     retry,
+    retry2,
+    // 0-RTT of version 2, and its Initial.
+    hex("e06b3343cf000014" ++ zeros ++ "d06b3343cf00000014" ++ zeros),
     short_packet,
     three_packets,
     // 0-RTT, then a packet of a version nobody here knows.
@@ -116,6 +131,81 @@ test "the short header packet of RFC 9001 appendix A.5 is unmasked" {
     try expect.equal(@as(u1, 0), unmasked.keyPhase());
     try expect.equal(false, unmasked.spin());
     try expect.equal(packet_number.PacketNumber.fromInt(654_360_564), packet_number.restore(unmasked.number, .fromInt(654_360_563)));
+}
+
+test "the packets of RFC 9369 appendix A are read in version 2, and written as they stand there" {
+    var datagram: [1200]u8 = @splat(0);
+    @memcpy(datagram[0..initial_masked2.len], initial_masked2);
+    var packets: packet.Packets = .init(&datagram, .literal(8));
+    const initial = try sealedOf(&packets);
+    try expect.equal(packet.Type.initial, initial.type);
+    try expect.equalDeep(@as(?Spoken, .v2), initial.version);
+    try expect.equalSlices(u8, client_id, initial.destination.slice());
+    const unmasked = initial.unmask(initial_mask2);
+    try expect.equalSlices(u8, initial_header2, unmasked.header);
+    try expect.equalDeep(packet_number.Truncated{ .value = 2, .len = .four }, unmasked.number);
+
+    var buffer: [1200]u8 = undefined;
+    const draft: packet.Draft = try .begin(&buffer, &.{ .initial = .{ .version = .v2, .destination = .empty, .source = try id(server_id) } }, .{ .value = 1, .len = .two });
+    const finished = try draft.finish(99, 0);
+    try expect.equalSlices(u8, answer_header2, finished.header());
+    finished.mask(answer_mask2);
+    try expect.equalSlices(u8, answer_masked2, finished.header());
+
+    var answer = retry2.*;
+    packets = .init(&answer, .literal(8));
+    const found = (try packets.next()).?.retry;
+    try expect.equal(Spoken.v2, found.version);
+    try expect.equalSlices(u8, "token", found.token);
+    var w: std.Io.Writer = .fixed(&buffer);
+    const header: packet.RetryHeader = .{ .version = .v2, .destination = .empty, .source = try id(server_id), .token = "token", .unused = 0xf };
+    try header.write(&w);
+    try expect.equalSlices(u8, found.covered, w.buffered());
+
+    var short = short_packet2.*;
+    packets = .init(&short, .literal(0));
+    const sealed = try sealedOf(&packets);
+    // A short header does not say its version.
+    try expect.equalDeep(@as(?Spoken, null), sealed.version);
+    try expect.equalSlices(u8, hex("4200bff4"), sealed.unmask(short_mask2).header);
+}
+
+test "the type of a long header is read by the numbers of its version" {
+    const Row = struct { u2, packet.Type };
+    const first_version = [_]Row{ .{ 0, .initial }, .{ 1, .zero_rtt }, .{ 2, .handshake } };
+    // RFC 9369 §3.2.
+    const second_version = [_]Row{ .{ 1, .initial }, .{ 2, .zero_rtt }, .{ 3, .handshake } };
+    for ([_][]const Row{ &first_version, &second_version }, [_]Spoken{ .v1, .v2 }, [_]u2{ 3, 0 }) |rows, version, retry_bits| {
+        for (rows) |row| {
+            const bits, const kind = row;
+            var datagram: [64]u8 = undefined;
+            const bytes = try longOf(&datagram, version, bits, kind == .initial);
+            try expect.equal(kind == .zero_rtt, packet.beginsEarly(bytes));
+            var packets: packet.Packets = .init(bytes, .literal(0));
+            const sealed = try sealedOf(&packets);
+            try expect.equal(kind, sealed.type);
+            try expect.equalDeep(@as(?Spoken, version), sealed.version);
+        }
+        var datagram: [64]u8 = undefined;
+        const bytes = try longOf(&datagram, version, retry_bits, false);
+        try expect.equal(false, packet.beginsEarly(bytes));
+        var packets: packet.Packets = .init(bytes, .literal(0));
+        try expect.equal(version, (try packets.next()).?.retry.version);
+    }
+    // Early data is told by its version: no such packet in one nobody here knows, in a short header or in half a one.
+    for ([_][]const u8{ hex("d0ff00001d000014" ++ zeros), hex("50000000010000"), hex("d0000000"), "" }) |bytes| {
+        try expect.equal(false, packet.beginsEarly(bytes));
+    }
+}
+
+/// A packet with a long header whose type has `bits`, and nothing but zeros behind its length.
+fn longOf(buffer: []u8, version: Spoken, bits: u2, has_token: bool) ![]u8 {
+    var w: std.Io.Writer = .fixed(buffer);
+    try w.writeByte(0xc0 | (@as(u8, bits) << 4));
+    try w.writeInt(u32, @backingInt(version.number()), .big);
+    try w.writeAll(if (has_token) hex("00000014") else hex("000014"));
+    try w.writeAll(hex(zeros));
+    return w.buffered();
 }
 
 test "the packets of one datagram are read in their order" {
@@ -240,10 +330,11 @@ test "a large buffer has a length of four bytes" {
 fn headerOf(case: *shakedown.Case, destination: ConnectionId, last: bool) !packet.Header {
     const s = case.source;
     const source = try anyIdOf(case);
+    const version = gen.enumValue(s, Spoken);
     return switch (gen.intRange(s, u2, 0, if (last) 3 else 2)) {
-        0 => .{ .initial = .{ .destination = destination, .source = source, .token = try gen.string(s, case.gpa, .{ .kind = .bytes, .max_len = 80 }) } },
-        1 => .{ .handshake = .{ .destination = destination, .source = source } },
-        2 => .{ .zero_rtt = .{ .destination = destination, .source = source } },
+        0 => .{ .initial = .{ .version = version, .destination = destination, .source = source, .token = try gen.string(s, case.gpa, .{ .kind = .bytes, .max_len = 80 }) } },
+        1 => .{ .handshake = .{ .version = version, .destination = destination, .source = source } },
+        2 => .{ .zero_rtt = .{ .version = version, .destination = destination, .source = source } },
         3 => .{ .one_rtt = .{ .destination = destination, .key_phase = gen.int(s, u1), .spin = gen.boolean(s) } },
     };
 }
@@ -292,10 +383,14 @@ fn writtenAndRead(_: void, case: *shakedown.Case) !void {
         try expect.equalSlices(u8, one.payload, unmasked.payload[0 .. unmasked.payload.len - packet.tag_len]);
         switch (one.header) {
             .initial => |*initial| {
+                try expect.equalDeep(@as(?Spoken, initial.version), sealed.version);
                 try expect.equalSlices(u8, initial.token, sealed.token);
                 try expect.equalSlices(u8, initial.source.slice(), sealed.source.slice());
             },
-            .zero_rtt, .handshake => |*ids| try expect.equalSlices(u8, ids.source.slice(), sealed.source.slice()),
+            .zero_rtt, .handshake => |*ids| {
+                try expect.equalDeep(@as(?Spoken, ids.version), sealed.version);
+                try expect.equalSlices(u8, ids.source.slice(), sealed.source.slice());
+            },
             .one_rtt => |*short| {
                 case.reached("short");
                 try expect.equal(short.key_phase, unmasked.keyPhase());

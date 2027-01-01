@@ -39,7 +39,7 @@ fn writeNumbered(header: *const wire.packet.Header, number: wire.PacketNumber) !
     if (header.* != .initial) return hello;
     var keyring: Keyring = .{};
     defer keyring.deinit();
-    keyring.installInitial(.client, &header.initial.destination);
+    keyring.installInitial(.client, header.initial.version, &header.initial.destination);
     try keyring.seal(&finished, number);
     return hello;
 }

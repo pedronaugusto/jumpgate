@@ -23,8 +23,11 @@ pub const Ending = union(enum) {
     reset,
     /// The system has no way to the server, and nothing was ever heard of it.
     no_route,
-    /// The server speaks no version this package does.
+    /// The server speaks no version this end does.
     no_common_version,
+    /// The server does not speak the version this end began in, and says that it speaks this one. Another connection may
+    /// begin in it: `Options.Client.after_negotiation`.
+    other_version: wire.SpokenVersion,
     /// `finish` waited as long as it was to.
     unfinished,
 };

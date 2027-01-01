@@ -331,6 +331,8 @@ interface: Io.net.Interface,
 is_full_speed: bool,
 receive_batch: u16,
 is_serving: bool,
+/// The versions clients are met in.
+versions: wire.VersionOrder,
 roams: bool,
 /// Whether a socket may be nobody's any more.
 note: aegis.Atomic(Door.Note) = .init(.none),
@@ -385,6 +387,7 @@ pub fn create(
     options: *const Options,
     roams: bool,
 ) (Allocator.Error || Io.RandomSecureError)!*Hub {
+    aegis.assert.invariant(options.versions.len > 0, "an endpoint speaks a version at least");
     const hub = try gpa.create(Hub);
     errdefer gpa.destroy(hub);
     const abilities = &asked.abilities;
@@ -415,6 +418,7 @@ pub fn create(
         .is_full_speed = options.is_full_speed,
         .receive_batch = options.receive_batch,
         .is_serving = options.is_serving,
+        .versions = options.versions,
         .roams = roams,
         .table = .init(.{ .dispatch = undefined, .ahead = ahead }),
         .foreign = foreign,
@@ -432,6 +436,7 @@ pub fn create(
         .common = place.common,
         .is_dealing = place.role == .lending,
         .is_serving = options.is_serving,
+        .versions = options.versions,
         .limits = options.limits,
     });
     guard.value().intakes.append(intake) catch aegis.assert.never("the table is empty");
@@ -1311,16 +1316,49 @@ pub const ConnectError = BeginError || error{
 /// Connects to a server, and returns when the handshake is done, or as soon as early data goes where that is asked for. The
 /// share in the connection is the caller's.
 pub fn connect(hub: *Hub, io: Io, address: *const IpAddress, options: *const options_of.Connect) ConnectError!*Link {
+    const ends_at = clock.now(io).saturatingAdd(options.handshake.timeout);
+    const other = switch (try hub.attempt(io, address, options, null)) {
+        .connected => |link| return link,
+        .other_version => |version| version,
+    };
+    // Nothing of the first attempt is good for this one (RFC 9000 §6.2): it is another connection, with what is left of the
+    // time.
+    var again = options.*;
+    again.handshake.timeout = time.between(clock.now(io), ends_at);
+    return switch (try hub.attempt(io, address, &again, other)) {
+        .connected => |link| link,
+        .other_version => aegis.assert.never("an attempt that a server's list led to takes no other list"),
+    };
+}
+
+/// What one attempt came to, where that is no error.
+const Attempt = union(enum) {
+    connected: *Link,
+    /// The server does not speak the version the attempt was in, but this one.
+    other_version: wire.SpokenVersion,
+};
+
+/// One attempt, in `after_negotiation` where a server's list led to it, and else in the version the client likes best.
+fn attempt(
+    hub: *Hub,
+    io: Io,
+    address: *const IpAddress,
+    options: *const options_of.Connect,
+    after_negotiation: ?wire.SpokenVersion,
+) ConnectError!Attempt {
     if (options.handshake.failure) |failure| failure.* = .{};
     if (!canAnswer(&hub.address, address)) return error.InvalidAddress;
     const door = try hub.doorToBeginBy(io);
     defer door.release();
     var settings = try options.tuning.settings(io, &door.abilitiesFor(address));
     settings.roams = hub.roams;
+    settings.versions = options.versions;
+    if (options.versions.len == 0) return error.InvalidOptions;
+    const original = after_negotiation orelse options.versions.items[0];
     const link = try Link.create(hub.gpa, address, null, door);
     link.packet_ceiling = options.tuning.packet_ceiling;
     var room: [Tokens.max_len]u8 = undefined;
-    const token = if (options.tokens) |tokens| tokens.take(io, address, &room) orelse "" else "";
+    const token = if (options.tokens) |tokens| tokens.take(io, address, original, &room) orelse "" else "";
     if (options.tokens) |tokens| link.keepTokens(io, tokens);
     const local, const first = hub.enter(io, link) catch |err| {
         link.release();
@@ -1331,11 +1369,16 @@ pub fn connect(hub: *Hub, io: Io, address: *const IpAddress, options: *const opt
         link.part(io);
         link.release();
     }
-    try hub.begin(io, link, .{ .client = .{ .tls = options.tls, .early = options.early, .settings = settings, .address = link.address, .destination = first, .local_id = local, .token = token } });
+    try hub.begin(io, link, .{ .client = .{ .tls = options.tls, .early = options.early, .settings = settings, .address = link.address, .destination = first, .local_id = local, .token = token, .after_negotiation = after_negotiation } });
     hub.shakeFirst(io, link, options) catch |err| {
-        return if (err == error.HandshakeFailed and link.hasNoRoute(io)) error.NetworkUnreachable else err;
+        if (err != error.HandshakeFailed) return err;
+        if (link.hasNoRoute(io)) return error.NetworkUnreachable;
+        const version = link.otherVersion(io) orelse return err;
+        link.part(io);
+        link.release();
+        return .{ .other_version = version };
     };
-    return link;
+    return .{ .connected = link };
 }
 
 /// Runs a client's handshake for as long as `connect` is to wait for it.
@@ -1445,19 +1488,22 @@ pub fn accept(hub: *Hub, io: Io, link: *Link, options: *const options_of.Accept)
     if (options.handshake.failure) |failure| failure.* = .{};
     const arrival = &link.arrival.?;
     const tuning = &options.tuning;
-    const settings = tuning.settings(io, &link.begun_by.abilitiesFor(&link.address)) catch |err| {
+    var settings = tuning.settings(io, &link.begun_by.abilitiesFor(&link.address)) catch |err| {
         hub.remove(io, link);
         return err;
     };
+    settings.versions = hub.versions;
     const local, const reset_token, const preferred = hub.assign(io, link, tuning.packet_ceiling) catch |err| {
         hub.remove(io, link);
         return err;
     };
     try hub.begin(io, link, .{ .server = .{
         .tls = options.tls,
+        .tickets_v2 = options.tickets_v2,
         .early = options.early,
         .settings = settings,
         .address = link.address,
+        .version = arrival.version,
         .original_destination = arrival.original,
         .retry_source = arrival.retrySource(),
         .local_id = local,

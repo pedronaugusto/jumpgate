@@ -18,6 +18,10 @@ const Span = time.Span;
 pub const Options = struct {
     /// Whether clients are met: `accept` gives them. An endpoint that does not serve can still connect.
     is_serving: bool = false,
+    /// The versions of QUIC clients are met in, the one the server likes best first: a client that knows more than one is
+    /// taken over to the first it has too, within the handshake (RFC 9368 §2.3). One that comes in another version is
+    /// answered with these. At least one. What the endpoint connects with `Connect.versions` says.
+    versions: wire.VersionOrder = .default,
     limits: Dispatch.Limits = .{},
     /// How long a client waits for `accept` at most. After that it is forgotten: its own handshake has most likely ended.
     patience: Span = .literal("10s"),
@@ -204,6 +208,11 @@ pub const Connect = struct {
     /// the program's `Connection.deinit` returns, or `connect` has failed: nothing of it is used after that, though the
     /// endpoint may still answer the peer.
     tls: cloak.tls.quic.Handshake.Options,
+    /// The versions of QUIC the client speaks, the one it likes best first. It begins in that one, and the server may go over
+    /// to another of them within the handshake. A server that does not speak the first answers with those it does: then
+    /// `connect` begins once more in the one that comes first here, a round trip later, and within the same
+    /// `handshake.timeout`. At least one, or it is `error.InvalidOptions`.
+    versions: wire.VersionOrder = .default,
     tuning: Tuning = .{},
     handshake: Handshake = .{},
     /// Whether data may go before the handshake is done (0-RTT). It does where `tls.resumption` has a session of an earlier
@@ -213,11 +222,13 @@ pub const Connect = struct {
     /// `tls.resumption` is set with it: without any it is an option that cannot be.
     ///
     /// The rest of the handshake runs on a task of its own, where `handshake.answerer` is asked too. How it ended
-    /// `Connection.confirmed` says.
+    /// `Connection.confirmed` says. A server that does not speak the session's version any more is not asked again then:
+    /// `Connection.ending` is `other_version`, and a `connect` without this word gets in.
     early: bool = false,
     /// What earlier connections were given by which this one is believed to be at its address at once, and where it puts
     /// what it is given itself. A server that is crowded, as after a restart, asks whoever brings nothing to come again: one
-    /// round trip more. It stays in place for as long as what `tls` refers to, and one is for all connections of a program.
+    /// round trip more. A token is brought in the version of QUIC it was given in alone. It stays in place for as long as
+    /// what `tls` refers to, and one is for all connections of a program.
     tokens: ?*Tokens = null,
 };
 
@@ -225,7 +236,13 @@ pub const Accept = struct {
     /// Whom the server is, and the protocols it takes. `parameters` stays empty. What it refers to stays in place until the
     /// program's `Connection.deinit` returns, or `accept` has failed: nothing of it is used after that, though the endpoint
     /// may still answer the peer.
+    ///
+    /// Its `tickets` are for clients that begin in version 1 of QUIC.
     tls: cloak.tls.quic.Handshake.ServerOptions,
+    /// The same for clients that begin in version 2, with keys of their own: a ticket is good for its version alone (RFC 9369
+    /// §5), and the keys of `tls.tickets` here are `error.InvalidOptions`. Null: those are given none, and no early data is
+    /// taken of them. Who changes the version in the handshake is given none in either case.
+    tickets_v2: ?*Handshaking.TicketKeys = null,
     tuning: Tuning = .{},
     handshake: Handshake = .{},
     /// By what early data is taken. Null: none is, and no client is told that it may send any. The guard stays in place for

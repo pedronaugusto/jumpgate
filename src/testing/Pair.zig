@@ -93,6 +93,9 @@ pub const Setup = struct {
     /// What each end has of earlier connections, or for later ones. It outlasts the pair.
     cache: ?*cloak.tls.SessionCache = null,
     tickets: ?*cloak.tls.TicketKeys = null,
+    tickets_v2: ?*cloak.tls.TicketKeys = null,
+    /// The version an earlier attempt of the client's was led to. Without one it begins in the first of its settings.
+    after_negotiation: ?wire.SpokenVersion = null,
     /// Whether the client sends before the handshake is done, and by what the server takes that.
     is_early: bool = false,
     early: ?options_of.EarlyData = null,
@@ -227,6 +230,7 @@ pub fn init(pair: *Pair, setup: Setup) !void {
         .settings = setup.client,
         .address = homes.get(.server),
         .token = setup.token,
+        .after_negotiation = setup.after_negotiation,
         .destination = original,
         .local_id = client_id,
     } });
@@ -240,10 +244,12 @@ pub fn init(pair: *Pair, setup: Setup) !void {
             .tickets = setup.tickets,
             .groups = setup.server_groups,
         },
+        .tickets_v2 = setup.tickets_v2,
         .early = setup.early,
         .settings = setup.server,
         .address = homes.get(.client),
         .original_destination = original,
+        .version = setup.after_negotiation orelse setup.client.versions.items[0],
         .retry_source = setup.retry,
         .local_id = server_id,
         .reset_token = reset_token,
@@ -279,13 +285,7 @@ pub fn step(pair: *Pair) !void {
         pair.idle_steps = 0;
     }
     var has_landed = false;
-    while (pair.takeDue()) |flight| {
-        defer own.free(flight.bytes);
-        has_landed = true;
-        const via = pair.socketAt(flight.to, &flight.goal) orelse continue;
-        pair.end(flight.to).receive(pair.now, via, &flight.from, flight.mark, flight.bytes);
-        try pair.pump();
-    }
+    while (try pair.land()) has_landed = true;
     if (has_landed) return;
     // A deadline that stays though it was served is a fault of the connection.
     pair.idle_steps += 1;
@@ -294,6 +294,16 @@ pub fn step(pair: *Pair) !void {
         if (time.isPast(pair.end(role).deadline(), pair.now)) pair.end(role).expire(pair.now);
     }
     try pair.pump();
+}
+
+/// Lands the first datagram that is due, and sends what both ends have to send then. False where none is due.
+pub fn land(pair: *Pair) !bool {
+    const flight = pair.takeDue() orelse return false;
+    defer own.free(flight.bytes);
+    const via = pair.socketAt(flight.to, &flight.goal) orelse return true;
+    pair.end(flight.to).receive(pair.now, via, &flight.from, flight.mark, flight.bytes);
+    try pair.pump();
+    return true;
 }
 
 /// The number of an end's socket that is reached at an address. Null where none is, or one that does not work.
@@ -436,7 +446,7 @@ fn earliestFlight(pair: *const Pair) ?usize {
     return first;
 }
 
-fn nextMoment(pair: *const Pair) ?Instant {
+pub fn nextMoment(pair: *const Pair) ?Instant {
     var at = time.earliest(pair.client.deadline(), pair.server.deadline());
     if (pair.earliestFlight()) |index| at = time.earliest(at, pair.flights.items[index].at);
     return at;
@@ -494,9 +504,9 @@ fn sealed(pair: *Pair, from: Role, kind: wire.packet.Type, payload: []const u8, 
     const number = state.recovery.number(space).?;
     const destination = state.peerId().*;
     const header: wire.packet.Header = switch (kind) {
-        .initial => .{ .initial = .{ .destination = destination, .source = state.local_id } },
-        .zero_rtt => .{ .zero_rtt = .{ .destination = destination, .source = state.local_id } },
-        .handshake => .{ .handshake = .{ .destination = destination, .source = state.local_id } },
+        .initial => .{ .initial = .{ .version = state.keyring.version, .destination = destination, .source = state.local_id } },
+        .zero_rtt => .{ .zero_rtt = .{ .version = state.keyring.original, .destination = destination, .source = state.local_id } },
+        .handshake => .{ .handshake = .{ .version = state.keyring.version, .destination = destination, .source = state.local_id } },
         .one_rtt => .{ .one_rtt = .{ .destination = destination, .key_phase = state.keyring.phase } },
     };
     const draft: wire.packet.Draft = try .begin(buffer, &header, try wire.packet_number.truncate(number, state.recovery.largestAcknowledged(space)));

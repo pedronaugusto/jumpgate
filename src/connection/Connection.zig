@@ -290,6 +290,12 @@ pub fn progress(connection: *const Connection) Progress {
     return if (keyring.canWrite(.handshake)) .answered else .begun;
 }
 
+/// The version the connection goes on in. It may be another than it began in, and is settled once the handshake is done: what
+/// the server gives for later connections (`newToken`, `giveToken`) is for that version alone (RFC 9369 §5).
+pub fn version(connection: *const Connection) wire.SpokenVersion {
+    return connection.state.keyring.version;
+}
+
 /// Where the peer is sent to now. A client's address can change while it is connected.
 pub fn peerAddress(connection: *const Connection) *const std.Io.net.IpAddress {
     return &connection.state.path.address;
@@ -402,8 +408,8 @@ pub fn wantsToken(connection: *const Connection) bool {
 }
 
 /// Gives the client a token, where `wantsToken` says so, by which it is believed at once to be at `peerAddress` when it comes
-/// the next time (RFC 9000 §8.1.3). At most 128 bytes, copied, that say nothing to the client and that nobody else can make:
-/// `Dispatch.addressToken` does.
+/// the next time (RFC 9000 §8.1.3), in this connection's `version`. At most 128 bytes, copied, that say nothing to the
+/// client and that nobody else can make: `Dispatch.addressToken` does.
 pub fn giveToken(connection: *Connection, token: []const u8) void {
     connection.state.address_token.give(&connection.state.path.address, token);
 }

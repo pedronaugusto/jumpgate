@@ -26,6 +26,10 @@ fn at(seconds: i64) token.Date {
     return now.saturatingAdd(.fromRaw(seconds));
 }
 
+fn v1(address: *const IpAddress) token.Bearer {
+    return .{ .address = address, .version = .v1 };
+}
+
 fn ip(text: []const u8, port: u16) !IpAddress {
     return IpAddress.parse(text, port);
 }
@@ -38,18 +42,18 @@ test "a Retry's token is good for the address, the port and the id it was given 
     const original: ConnectionId = try .init("first id");
     const source: ConnectionId = try .init("the retry's id");
     var bytes: [token.len]u8 = undefined;
-    token.sealRetry(&bytes, &bench.keys, bench.prng.random(), now, &client, &source, &original);
+    token.sealRetry(&bytes, &bench.keys, bench.prng.random(), now, v1(&client), &source, &original);
 
-    const opened = token.open(&bytes, &bench.keys, at(15), lifetimes, &client, &source);
+    const opened = token.open(&bytes, &bench.keys, at(15), lifetimes, v1(&client), &source);
     try std.testing.expect(opened == .retry);
     try expect.equalSlices(u8, "first id", opened.retry.slice());
 
-    try expect.equal(.refused, token.open(&bytes, &bench.keys, at(16), lifetimes, &client, &source));
+    try expect.equal(.refused, token.open(&bytes, &bench.keys, at(16), lifetimes, v1(&client), &source));
     // The clock was set back.
-    try expect.equal(.refused, token.open(&bytes, &bench.keys, at(-1), lifetimes, &client, &source));
-    try expect.equal(.refused, token.open(&bytes, &bench.keys, now, lifetimes, &try ip("192.0.2.2", 4433), &source));
-    try expect.equal(.refused, token.open(&bytes, &bench.keys, now, lifetimes, &try ip("192.0.2.1", 4434), &source));
-    try expect.equal(.refused, token.open(&bytes, &bench.keys, now, lifetimes, &client, &original));
+    try expect.equal(.refused, token.open(&bytes, &bench.keys, at(-1), lifetimes, v1(&client), &source));
+    try expect.equal(.refused, token.open(&bytes, &bench.keys, now, lifetimes, v1(&try ip("192.0.2.2", 4433)), &source));
+    try expect.equal(.refused, token.open(&bytes, &bench.keys, now, lifetimes, v1(&try ip("192.0.2.1", 4434)), &source));
+    try expect.equal(.refused, token.open(&bytes, &bench.keys, now, lifetimes, v1(&client), &original));
 }
 
 test "a token for later is good for the address from any port, and an old one is as none" {
@@ -58,16 +62,38 @@ test "a token for later is good for the address from any port, and an old one is
     defer bench.keys.deinit();
     const client = try ip("2001:db8::1", 1000);
     var bytes: [token.len]u8 = undefined;
-    token.sealAddress(&bytes, &bench.keys, bench.prng.random(), now, &client);
-    const opened = token.open(&bytes, &bench.keys, at(3600), lifetimes, &try ip("2001:db8::1", 2000), &.empty);
+    token.sealAddress(&bytes, &bench.keys, bench.prng.random(), now, v1(&client));
+    const opened = token.open(&bytes, &bench.keys, at(3600), lifetimes, v1(&try ip("2001:db8::1", 2000)), &.empty);
     try std.testing.expect(opened == .address);
     // Each has a mark of its own, however alike they are.
     var other: [token.len]u8 = undefined;
-    token.sealAddress(&other, &bench.keys, bench.prng.random(), now, &client);
-    const another = token.open(&other, &bench.keys, now, lifetimes, &client, &.empty);
+    token.sealAddress(&other, &bench.keys, bench.prng.random(), now, v1(&client));
+    const another = token.open(&other, &bench.keys, now, lifetimes, v1(&client), &.empty);
     try std.testing.expect(!std.mem.eql(u8, &opened.address, &another.address));
-    try expect.equal(.unknown, token.open(&bytes, &bench.keys, at(3601), lifetimes, &client, &.empty));
-    try expect.equal(.unknown, token.open(&bytes, &bench.keys, now, lifetimes, &try ip("2001:db8::2", 1000), &.empty));
+    try expect.equal(.unknown, token.open(&bytes, &bench.keys, at(3601), lifetimes, v1(&client), &.empty));
+    try expect.equal(.unknown, token.open(&bytes, &bench.keys, now, lifetimes, v1(&try ip("2001:db8::2", 1000)), &.empty));
+}
+
+test "a token is good for its own version of QUIC alone" {
+    var bench: Bench = undefined;
+    bench.init(1);
+    defer bench.keys.deinit();
+    const client = try ip("192.0.2.1", 4433);
+    const source: ConnectionId = try .init("source");
+    for (std.enums.values(wire.SpokenVersion)) |version| {
+        var of_retry: [token.len]u8 = undefined;
+        token.sealRetry(&of_retry, &bench.keys, bench.prng.random(), now, .{ .address = &client, .version = version }, &source, &source);
+        var of_address: [token.len]u8 = undefined;
+        token.sealAddress(&of_address, &bench.keys, bench.prng.random(), now, .{ .address = &client, .version = version });
+        for (std.enums.values(wire.SpokenVersion)) |brought_in| {
+            const bearer: token.Bearer = .{ .address = &client, .version = brought_in };
+            const is_good = brought_in == version;
+            const retried = token.open(&of_retry, &bench.keys, now, lifetimes, bearer, &source);
+            try expect.equal(@as(std.meta.Tag(token.Opened), if (is_good) .retry else .refused), std.meta.activeTag(retried));
+            const returned = token.open(&of_address, &bench.keys, now, lifetimes, bearer, &source);
+            try expect.equal(@as(std.meta.Tag(token.Opened), if (is_good) .address else .unknown), std.meta.activeTag(returned));
+        }
+    }
 }
 
 test "a token is believed once while it is good, whatever number of others comes, up to those there is room for" {
@@ -112,17 +138,17 @@ test "a token changed anywhere, cut, or another server's is not believed" {
     const client = try ip("192.0.2.1", 4433);
     const source: ConnectionId = try .init("source");
     var bytes: [token.len]u8 = undefined;
-    token.sealRetry(&bytes, &bench.keys, bench.prng.random(), now, &client, &source, &source);
-    try expect.equal(.refused, token.open(&bytes, &other.keys, now, lifetimes, &client, &source));
+    token.sealRetry(&bytes, &bench.keys, bench.prng.random(), now, v1(&client), &source, &source);
+    try expect.equal(.refused, token.open(&bytes, &other.keys, now, lifetimes, v1(&client), &source));
     for (0..bytes.len) |i| {
-        try expect.equal(.unknown, token.open(bytes[0..i], &bench.keys, now, lifetimes, &client, &source));
+        try expect.equal(.unknown, token.open(bytes[0..i], &bench.keys, now, lifetimes, v1(&client), &source));
         bytes[i] ^= 1;
-        const opened = token.open(&bytes, &bench.keys, now, lifetimes, &client, &source);
+        const opened = token.open(&bytes, &bench.keys, now, lifetimes, v1(&client), &source);
         // 1 with its lowest bit changed is 0, which is no kind.
         try std.testing.expect(if (i == 0) opened == .unknown else opened == .refused);
         bytes[i] ^= 1;
     }
-    try std.testing.expect(token.open(&bytes, &bench.keys, now, lifetimes, &client, &source) == .retry);
+    try std.testing.expect(token.open(&bytes, &bench.keys, now, lifetimes, v1(&client), &source) == .retry);
 }
 
 test "one id has one reset token for one secret" {

@@ -216,18 +216,26 @@ pub fn init(state: *State, gpa: Allocator, now: Instant, options: *const Options
     state.lifetime.kept_for = settings.keep_alive_for;
     state.recovery = .init(now, state.random.exposeMut().random());
     if (settings.marks) state.recovery.marks.phase = .testing;
+    const versions: Handshaking.Versions = switch (options.*) {
+        .client => |*client| .{
+            .own = settings.versions,
+            .original = client.after_negotiation orelse if (settings.versions.len > 0) settings.versions.items[0] else return error.InvalidOptions,
+            .is_second = client.after_negotiation != null,
+        },
+        .server => |*server| .{ .own = settings.versions, .original = server.version },
+    };
     var parameters = state.describe(settings, if (options.* == .client) null else options.server.reset_token);
+    parameters.version_information = .{ .chosen = versions.original.number(), .available = settings.versions };
     if (preferred) |*other| parameters.preferred_address = other.told;
     const terms: Handshaking.Terms = switch (options.*) {
         .client => |*client| .{ .client = .{ .tls = client.tls, .early = client.early } },
-        .server => |*server| .{ .server = .{ .tls = server.tls, .early = server.early, .is_proven = server.is_address_validated } },
+        .server => |*server| .{ .server = .{ .tls = server.tls, .tickets_v2 = server.tickets_v2, .early = server.early, .is_proven = server.is_address_validated } },
     };
-    state.handshaking.init(gpa, terms, &parameters) catch |err| {
+    state.handshaking.init(gpa, terms, &versions, &parameters) catch |err| {
         state.random.deinit();
         return err;
     };
-    // A client that answers a Retry sends to the id the Retry gave, and both make the keys from that.
-    state.keyring.installInitial(role, if (state.retry) |*retry| retry else &state.original);
+    state.keyring.installInitial(role, versions.original, state.firstId());
     // The client's hello is ready before anything comes.
     if (role == .server) return;
     state.drive() catch |err| switch (err) {
@@ -249,6 +257,12 @@ pub fn deinit(state: *State) void {
     state.keyring.deinit();
     state.random.deinit();
     state.* = undefined;
+}
+
+/// Where the client sends until it hears from the server. One that answers a Retry sends to the id the Retry gave, and both
+/// make the keys of Initial packets from that.
+pub fn firstId(state: *const State) *const ConnectionId {
+    return if (state.retry) |*retry| retry else &state.original;
 }
 
 /// This end's transport parameters.

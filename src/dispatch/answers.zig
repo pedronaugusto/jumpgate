@@ -19,22 +19,24 @@ const most_reset = 42;
 
 const never_full = "an answer has room for the longest";
 
-/// A Retry: the client is to come again, to `source`, with this token.
-pub fn retry(buffer: *[max_len]u8, client: *const ConnectionId, original: *const ConnectionId, source: *const ConnectionId, token: []const u8, random: std.Random) []u8 {
+/// A Retry with its tag: the client is to come again, to `header.source`, with this token. `original` is the id its packet
+/// went to.
+pub fn retry(buffer: *[max_len]u8, header: *const wire.packet.RetryHeader, original: *const ConnectionId) []u8 {
     var w: Writer = .fixed(buffer);
-    const header: wire.packet.RetryHeader = .{ .destination = client.*, .source = source.*, .token = token, .unused = random.int(u4) };
     header.write(&w) catch aegis.assert.never(never_full);
-    const tag = cloak.tls.quic.retry.tag(.v1, original.slice(), w.buffered()) catch |err| switch (err) {
-        error.InvalidConnectionId => aegis.assert.never("an id of version 1 has 20 bytes at most"),
+    const tag = cloak.tls.quic.retry.tag(Keyring.ciphersOf(header.version), original.slice(), w.buffered()) catch |err| switch (err) {
+        error.InvalidConnectionId => aegis.assert.never("an id has 20 bytes at most in both versions"),
     };
     w.writeAll(&tag) catch aegis.assert.never(never_full);
     return w.buffered();
 }
 
-/// The versions this end speaks, for a packet of another.
-pub fn negotiation(buffer: *[max_len]u8, packet: *const wire.invariant.Long, random: std.Random) []u8 {
+/// The versions this end speaks, all of them (RFC 9368 §2.1), for a packet of another.
+pub fn negotiation(buffer: *[max_len]u8, spoken: *const wire.VersionOrder, packet: *const wire.invariant.Long, random: std.Random) []u8 {
+    var versions: [wire.VersionOrder.max]wire.Version = undefined;
+    for (spoken.slice(), versions[0..spoken.len]) |version, *number| number.* = version.number();
     var w: Writer = .fixed(buffer);
-    const offer: wire.invariant.Offer = .{ .destination = packet.source, .source = packet.destination, .versions = &.{.v1}, .unused = random.int(u6) };
+    const offer: wire.invariant.Offer = .{ .destination = packet.source, .source = packet.destination, .versions = versions[0..spoken.len], .unused = random.int(u6) };
     offer.write(&w) catch aegis.assert.never(never_full);
     return w.buffered();
 }
@@ -51,12 +53,12 @@ pub fn reset(buffer: *[max_len]u8, answered_len: usize, token: *const wire.Reset
     return datagram;
 }
 
-/// A CONNECTION_CLOSE to a client whose first packet went to `destination`: no connection begins.
-pub fn refusal(buffer: *[max_len]u8, client: *const ConnectionId, destination: *const ConnectionId, code: wire.Code, reason: []const u8) []u8 {
+/// A CONNECTION_CLOSE to a client whose first packet, of `version`, went to `destination`: no connection begins.
+pub fn refusal(buffer: *[max_len]u8, version: wire.SpokenVersion, client: *const ConnectionId, destination: *const ConnectionId, code: wire.Code, reason: []const u8) []u8 {
     var keyring: Keyring = .{};
     defer keyring.deinit();
-    keyring.installInitial(.server, destination);
-    const header: wire.packet.Header = .{ .initial = .{ .destination = client.*, .source = destination.* } };
+    keyring.installInitial(.server, version, destination);
+    const header: wire.packet.Header = .{ .initial = .{ .version = version, .destination = client.*, .source = destination.* } };
     const number: wire.PacketNumber = .fromInt(0);
     const truncated = wire.packet_number.truncate(number, null) catch aegis.assert.never("the first number is near");
     const draft = wire.packet.Draft.begin(buffer, &header, truncated) catch aegis.assert.never(never_full);

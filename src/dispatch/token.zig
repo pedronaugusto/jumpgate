@@ -1,6 +1,7 @@
 //! What a client brings to show that it is where it says (RFC 9000 §8.1): the token of a Retry, and one a connection
-//! gives for the next. Both are sealed, so a client can neither read nor make one, and hold the address they are good
-//! for and the time they were made. A Retry's holds the id the client first sent to as well: the server has kept nothing.
+//! gives for the next. Both are sealed, so a client can neither read nor make one, and hold the address and the version of
+//! QUIC they are good for and the time they were made (RFC 9369 §5). A Retry's holds the id the client first sent to as
+//! well: the server has kept nothing.
 //!
 //! ```
 //! kind (1), nonce (24), sealed { seconds since 1970 (8), id's length (1), id (20) }, tag (16)
@@ -49,14 +50,22 @@ pub const Lifetimes = struct {
     address: time.Span = .literal("24h"),
 };
 
+/// Who a token is for, or who brings one.
+pub const Bearer = struct {
+    address: *const IpAddress,
+    /// That of the packet a Retry answers or a token comes in. To be good for a later connection, the version the one that
+    /// gives it has at its end.
+    version: wire.SpokenVersion,
+};
+
 /// Writes the token of a Retry whose source id is `source`, to a client that first sent to `original`.
-pub fn sealRetry(out: *[len]u8, keys: *const Keys, random: std.Random, now: Date, from: *const IpAddress, source: *const ConnectionId, original: *const ConnectionId) void {
-    seal(out, keys, random, now, .retry, &bindingOf(.retry, from, source), original);
+pub fn sealRetry(out: *[len]u8, keys: *const Keys, random: std.Random, now: Date, client: Bearer, source: *const ConnectionId, original: *const ConnectionId) void {
+    seal(out, keys, random, now, .retry, &bindingOf(.retry, client, source), original);
 }
 
 /// Writes a token for the next connection of a client whose address is proven.
-pub fn sealAddress(out: *[len]u8, keys: *const Keys, random: std.Random, now: Date, from: *const IpAddress) void {
-    seal(out, keys, random, now, .address, &bindingOf(.address, from, &.empty), &.empty);
+pub fn sealAddress(out: *[len]u8, keys: *const Keys, random: std.Random, now: Date, client: Bearer) void {
+    seal(out, keys, random, now, .address, &bindingOf(.address, client, &.empty), &.empty);
 }
 
 fn seal(out: *[len]u8, keys: *const Keys, random: std.Random, now: Date, kind: Kind, binding: *const Binding, original: *const ConnectionId) void {
@@ -71,13 +80,13 @@ fn seal(out: *[len]u8, keys: *const Keys, random: std.Random, now: Date, kind: K
     Aead.encrypt(sealed, out[len - Aead.tag_length ..], &plain, binding.constSlice(), nonce.*, keys.forTokens().*);
 }
 
-/// Reads what a client brought from `from` in a packet to `destination`.
-pub fn open(token: []const u8, keys: *const Keys, now: Date, lifetimes: Lifetimes, from: *const IpAddress, destination: *const ConnectionId) Opened {
+/// Reads what a client brought in a packet to `destination`.
+pub fn open(token: []const u8, keys: *const Keys, now: Date, lifetimes: Lifetimes, client: Bearer, destination: *const ConnectionId) Opened {
     if (token.len != len) return .unknown;
     const kind: Kind = @fromBackingInt(token[0]);
     const binding = switch (kind) {
-        .retry => bindingOf(.retry, from, destination),
-        .address => bindingOf(.address, from, &.empty),
+        .retry => bindingOf(.retry, client, destination),
+        .address => bindingOf(.address, client, &.empty),
         _ => return .unknown,
     };
     const failed: Opened = if (kind == .retry) .refused else .unknown;
@@ -97,7 +106,7 @@ pub fn open(token: []const u8, keys: *const Keys, now: Date, lifetimes: Lifetime
 
 /// What a token is good for without having it inside.
 const Binding = struct {
-    bytes: [1 + 16 + 2 + ConnectionId.max_len]u8 = undefined,
+    bytes: [1 + 4 + 16 + 2 + ConnectionId.max_len]u8 = undefined,
     used: usize = 0,
 
     fn append(binding: *Binding, bytes: []const u8) void {
@@ -112,16 +121,19 @@ const Binding = struct {
 
 /// A Retry's holds for the port too and for the id the Retry gave: the client answers from where it asked. A later
 /// connection comes from another port.
-fn bindingOf(kind: Kind, from: *const IpAddress, source: *const ConnectionId) Binding {
+fn bindingOf(kind: Kind, client: Bearer, source: *const ConnectionId) Binding {
     var binding: Binding = .{};
     binding.append(&.{@backingInt(kind)});
-    switch (from.*) {
+    var version: [4]u8 = undefined;
+    std.mem.writeInt(u32, &version, @backingInt(client.version.number()), .big);
+    binding.append(&version);
+    switch (client.address.*) {
         .ip4 => |ip4| binding.append(&ip4.bytes),
         .ip6 => |ip6| binding.append(&ip6.bytes),
     }
     if (kind != .retry) return binding;
     var port: [2]u8 = undefined;
-    std.mem.writeInt(u16, &port, from.getPort(), .big);
+    std.mem.writeInt(u16, &port, client.address.getPort(), .big);
     binding.append(&port);
     binding.append(source.slice());
     return binding;

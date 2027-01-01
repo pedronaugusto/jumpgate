@@ -218,13 +218,15 @@ fn headerOf(state: *const State, space: Space) packet.Header {
     const destination = state.peerId().*;
     return switch (space) {
         .initial => .{ .initial = .{
+            .version = state.keyring.version,
             .destination = destination,
             .source = state.local_id,
             .token = if (state.role == .client) state.token.constItems() else "",
         } },
-        .handshake => .{ .handshake = .{ .destination = destination, .source = state.local_id } },
+        .handshake => .{ .handshake = .{ .version = state.keyring.version, .destination = destination, .source = state.local_id } },
         .application => if (state.keyring.sealsEarly())
-            .{ .zero_rtt = .{ .destination = destination, .source = state.local_id } }
+            // Early data stays in the version the client began in (RFC 9369 §4.1).
+            .{ .zero_rtt = .{ .version = state.keyring.original, .destination = destination, .source = state.local_id } }
         else
             .{ .one_rtt = .{ .destination = destination, .key_phase = state.keyring.phase } },
     };
@@ -517,7 +519,7 @@ fn farewellFor(state: *const State, space: Space) wire.frame.ConnectionClose {
         .here => |cause| cause,
         .fault => |err| .{ .transport = .{ .code = Fault.codeOf(err, state.handshaking.alert()), .frame = state.fault_frame } },
         .unfinished => if (state.finishing) |*finishing| finishing.cause else .{ .transport = .{ .code = .no_error } },
-        .peer, .idle, .reset, .no_route, .no_common_version => .{ .transport = .{ .code = .no_error } },
+        .peer, .idle, .reset, .no_route, .no_common_version, .other_version => .{ .transport = .{ .code = .no_error } },
     };
     // An application's code is not for the levels anybody can read (§10.2.3).
     if (cause == .application and space != .application) return .{ .cause = .{ .transport = .{ .code = .application_error } } };
