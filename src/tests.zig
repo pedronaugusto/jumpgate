@@ -34,6 +34,13 @@ test {
     _ = @import("connection/resume_test.zig");
     _ = @import("connection/token_test.zig");
     _ = @import("connection/version_test.zig");
+    _ = @import("qlog/Ring_test.zig");
+    _ = @import("qlog/text_test.zig");
+    _ = @import("qlog/frames_test.zig");
+    _ = @import("qlog/parameters_test.zig");
+    _ = @import("qlog/Trace_test.zig");
+    _ = @import("qlog/connection_test.zig");
+    _ = @import("qlog/endpoint_test.zig");
     _ = @import("dispatch/token_test.zig");
     _ = @import("dispatch/Dispatch_test.zig");
     _ = @import("endpoint/control_test.zig");
