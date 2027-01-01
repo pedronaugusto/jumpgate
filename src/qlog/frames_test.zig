@@ -153,7 +153,7 @@ test "a number above what a double holds is told whole" {
 test "of what a frame carries its length is told and none of it" {
     var bench: Bench = .{};
     defer bench.deinit();
-    const secret = "attack at dawn";
+    const secret = "arrive at dawn";
     const hidden = [_]wire.Frame{
         .{ .crypto = .{ .offset = 12, .data = secret } },
         .{ .stream = .{ .stream = .fromInt(8), .offset = 12, .data = secret, .fin = true } },
