@@ -1,5 +1,8 @@
 {
   "compile_step": "check",
+  "shards": {
+    "riscv64": 3
+  },
   "targets": [
     "x86_64-linux-gnu",
     "aarch64-linux-gnu",
