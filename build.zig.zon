@@ -1,6 +1,6 @@
 .{
     .name = .jumpgate,
-    .version = "0.2.0",
+    .version = "0.2.1",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4e8e27556c3f82de,
     .paths = .{ "build.zig", "build.zig.zon", "src", "docs/design.md", "README.md", "CHANGELOG.md", "LICENSE" },

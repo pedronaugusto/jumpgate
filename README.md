@@ -37,7 +37,7 @@ connection a trace: see [A connection's trace](#a-connections-trace).
 
 ## Install
 
-Requires Zig 0.17.1. Fetch with `zig fetch --save "git+https://github.com/pedronaugusto/jumpgate#v0.2.0"`, then obtain
+Requires Zig 0.17.1. Fetch with `zig fetch --save "git+https://github.com/pedronaugusto/jumpgate#v0.2.1"`, then obtain
 the `jumpgate` module through `b.dependency` and add it to your module's imports. It depends on
 [cloak](https://github.com/pedronaugusto/cloak), which has TLS 1.3 and the packets' ciphers, on
 [almanac](https://github.com/pedronaugusto/almanac), which has the calendar, and on
