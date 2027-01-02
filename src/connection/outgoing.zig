@@ -18,6 +18,9 @@ const packet = wire.packet;
 
 /// With less room than this left in a datagram no other packet is begun in it.
 const least_packet = 128;
+/// What the packet of any level takes that says by its code alone that the connection is over: 54 bytes of header at most,
+/// 18 of frame and 16 of tag. A client's Initial packet may have a token besides, and its datagram is full.
+const least_farewell = 96;
 /// With so many ranges to report and nothing in flight, an ACK asks for one itself, so that the ranges get fewer.
 const many_ranges = 32;
 
@@ -487,22 +490,28 @@ fn writeDatagrams(state: *State, builder: *Builder, urgency: Urgency) void {
 /// (§10.2.3).
 fn sayFarewell(state: *State, buffer: []u8) usize {
     if (!state.lifetime.is_farewell_due) return 0;
-    const used = writeFarewells(state, buffer);
+    const room: usize = @intCast(@min(buffer.len, state.lifetime.farewellRoom())); // safe: at most the buffer
+    const used = writeFarewells(state, buffer[0..room]);
     // Where nothing went it is still due, and goes with what the next datagram of the peer's allows.
-    if (used > 0) state.lifetime.is_farewell_due = false;
+    if (used > 0) state.lifetime.told(used);
     return used;
 }
 
 fn writeFarewells(state: *State, buffer: []u8) usize {
+    var levels: usize = 0;
+    for (std.enums.values(Space)) |space| levels += @intFromBool(state.keyring.canWrite(space));
+    // A client's datagram with an Initial packet is full.
+    const is_full = state.role == .client and state.keyring.canWrite(.initial);
+    // Nobody knows which level the peer can read, so it is all of them or none.
+    if (levels > 1 and buffer.len < levels * least_farewell) return 0;
+    if (is_full and buffer.len < State.least_packet) return 0;
     var used: usize = 0;
     for (std.enums.values(Space)) |space| {
         if (!state.keyring.canWrite(space)) continue;
-        const has_later = for (std.enums.values(Space)) |later| {
-            if (@backingInt(later) > @backingInt(space) and state.keyring.canWrite(later)) break true;
-        } else false;
-        // A client's datagram with an Initial packet is full.
-        const least = if (!has_later and state.role == .client and state.keyring.canWrite(.initial)) buffer.len - used else 0;
-        used += writeFarewell(state, space, buffer[used..], least) orelse return used;
+        levels -= 1;
+        // The words of one level leave the later ones their room.
+        const room = buffer[used .. buffer.len - levels * least_farewell];
+        used += writeFarewell(state, space, room, if (is_full and levels == 0) room.len else 0) orelse return used;
     }
     return used;
 }

@@ -1,5 +1,6 @@
 //! Whether a connection lives, why it ended, and the times that belong to that: idle time, keep-alive, and how long
 //! it goes on answering once it is closed (RFC 9000 §10).
+const std = @import("std");
 const wire = @import("../wire.zig");
 const time = @import("time.zig");
 const Fault = @import("Fault.zig");
@@ -72,6 +73,11 @@ ends_at: Instant = .epoch,
 is_farewell_due: bool = false,
 unanswered: u32 = 0,
 answer_after: u32 = 1,
+/// Whether the closing frame went unasked, as it does once. Each after it is an answer.
+is_told: bool = false,
+/// The bytes that came while the connection closes, and those that answered them.
+late: u64 = 0,
+answered: u64 = 0,
 
 const Lifetime = @This();
 
@@ -173,14 +179,29 @@ fn settle(lifetime: *Lifetime, now: Instant, ending: Ending, reason: []const u8,
     lifetime.ends_at = now.saturatingAdd(probe_timeout.saturatingMul(3));
 }
 
-/// A datagram came while the connection closes.
-pub fn heardLate(lifetime: *Lifetime) void {
+/// A datagram of `len` bytes came while the connection closes.
+pub fn heardLate(lifetime: *Lifetime, len: usize) void {
     if (lifetime.phase != .closing) return;
+    lifetime.late +|= len;
     lifetime.unanswered += 1;
     if (lifetime.unanswered < lifetime.answer_after) return;
     lifetime.unanswered = 0;
     lifetime.answer_after *|= 2;
     lifetime.is_farewell_due = true;
+}
+
+/// How many bytes the closing frame's datagram may have. Answers have three times what came: nothing is opened any more, so
+/// that may be anybody's (§10.2.1).
+pub fn farewellRoom(lifetime: *const Lifetime) u64 {
+    if (!lifetime.is_told) return std.math.maxInt(u64);
+    return lifetime.late *| 3 -| lifetime.answered;
+}
+
+/// The closing frame went, in a datagram of `len` bytes.
+pub fn told(lifetime: *Lifetime, len: usize) void {
+    lifetime.is_farewell_due = false;
+    if (lifetime.is_told) lifetime.answered +|= len;
+    lifetime.is_told = true;
 }
 
 /// The words the connection was closed with, as many as were kept.

@@ -51,7 +51,7 @@ test "a closed connection answers the first datagram, then the second after it, 
     var answers: [8]bool = undefined;
     life.is_farewell_due = false;
     for (&answers) |*answer| {
-        life.heardLate();
+        life.heardLate(1200);
         answer.* = life.is_farewell_due;
         life.is_farewell_due = false;
     }
@@ -59,6 +59,21 @@ test "a closed connection answers the first datagram, then the second after it, 
     try expect.equal(at(300), life.deadline(probe_timeout, true).?);
     life.expire(at(300), probe_timeout);
     try expect.equal(Lifetime.Phase.over, life.phase);
+}
+
+test "a closed connection's answers have three times the bytes that came since" {
+    var life: Lifetime = .init(at(0), .literal("30s"), null);
+    life.close(at(0), .{ .here = .{ .application = 7 } }, "", probe_timeout);
+    // The first answers nobody.
+    try expect.equal(@as(u64, std.math.maxInt(u64)), life.farewellRoom());
+    life.told(1200);
+    try expect.equal(@as(u64, 0), life.farewellRoom());
+    life.heardLate(21);
+    try expect.equal(@as(u64, 63), life.farewellRoom());
+    life.told(40);
+    try expect.equal(@as(u64, 23), life.farewellRoom());
+    life.heardLate(21);
+    try expect.equal(@as(u64, 86), life.farewellRoom());
 }
 
 test "words are cut to what is kept, and the first ending stays" {

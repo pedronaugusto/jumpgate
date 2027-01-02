@@ -29,7 +29,7 @@ pub fn receive(state: *State, told: Instant, via: u8, from: *const std.Io.net.Ip
     if (state.path.isAt(from, via)) state.path.received +|= datagram.len;
     switch (state.lifetime.phase) {
         .alive => {},
-        .closing => return state.lifetime.heardLate(),
+        .closing => return state.lifetime.heardLate(datagram.len),
         .draining, .over => return,
     }
     var is_opened = false;

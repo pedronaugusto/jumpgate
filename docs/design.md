@@ -343,7 +343,8 @@ it, and a server's memory with it, for as long as both live. Streams one way are
 never end.
 
 **Closing.** `close` ends at once, `finish` once all that was finished is acknowledged and the datagrams have gone. The
-closing state answers fewer and fewer packets; closing and draining last three probe timeouts, then `isOver`.
+closing state answers fewer and fewer packets, with at most three times the bytes that came since it began: it opens none of
+them, so they may be anybody's. Draining says nothing. Both last three probe timeouts, then `isOver`.
 
 **Where the peer is** (§9). A client's address may change once the handshake is confirmed, mostly because a router gave
 it another port. `State` has a `Path` for the address in use, one for the address the client was last proven to be at

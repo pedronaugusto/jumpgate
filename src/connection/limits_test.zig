@@ -695,3 +695,38 @@ test "an end that has closed answers with no more than three times what comes" {
         try std.testing.expect(went > 0);
     };
 }
+
+test "a peer that missed the closing frame is told with its next packet, in the words where they fit" {
+    for ([_]struct { usize, []const u8 }{ .{ 1, "" }, .{ 200, &@as([128]u8, @splat('w')) } }) |case| {
+        const size, const words = case;
+        var pair: Pair = undefined;
+        try pair.init(.{});
+        defer pair.deinit();
+        try pair.handshake();
+        try pair.pass(.literal("1s"));
+        pair.server.close(pair.now, 7, &@as([128]u8, @splat('w')));
+        try pair.pump();
+        pair.loseAll();
+        try pair.client.sendDatagram(pair.now, @as([200]u8, @splat(1))[0..size], .{});
+        const ending = (try pair.wait(.client, .closed)).closed;
+        try expect.equal(@as(u62, 7), ending.peer.application);
+        try expect.equalSlices(u8, words, pair.client.closeReason());
+    }
+}
+
+test "an end whose peer has closed says nothing to what still comes" {
+    for ([_]wire.Role{ .client, .server }) |role| {
+        var pair: Pair = undefined;
+        try pair.init(.{});
+        defer pair.deinit();
+        try pair.handshake();
+        pair.end(role.peer()).close(pair.now, 7, "");
+        _ = try pair.wait(role, .closed);
+        var buffer: [Connection.max_datagram_size]u8 = undefined;
+        for (0..40) |turn| {
+            var late: [1200]u8 = @splat(0x41);
+            pair.bring(role, late[0..if (turn % 2 == 0) 21 else 1200]);
+            try expect.equal(@as(?Connection.Outgoing, null), pair.end(role).send(pair.now, &buffer));
+        }
+    }
+}

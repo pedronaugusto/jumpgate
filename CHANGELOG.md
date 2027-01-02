@@ -6,6 +6,10 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security
+
+- While closing, a connection answers with at most three times the bytes it receives.
+
 ## [0.2.0] - 2027-01-01
 
 ### Breaking

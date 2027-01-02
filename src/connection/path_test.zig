@@ -352,6 +352,38 @@ test "a close at an address that is not proven leaves its words out where they d
     try expect.equalSlices(u8, "", pair.client.closeReason());
 }
 
+test "an end that closes at an address that is not proven keeps to what the address may have, and to three times what comes" {
+    // Whether the address has had all it may when the end closes, so that the first closing frame waits too.
+    for ([_]bool{ false, true }) |is_spent| {
+        var pair: Pair = undefined;
+        try pair.init(.{});
+        defer pair.deinit();
+        try pair.handshake();
+        _ = try play(&pair, 60);
+        pair.addresses.set(.client, elsewhere);
+        try pair.client.sendDatagram(pair.now, payload[0..60], .{});
+        while (!pair.server.peerAddress().eql(&elsewhere)) try pair.step();
+        const path = &pair.server.state.path;
+        try std.testing.expect(!path.is_validated);
+        path.sent = if (is_spent) path.received * 3 else 0;
+        pair.server.close(pair.now, 9, &@as([128]u8, @splat('w')));
+        var buffer: [Connection.max_datagram_size]u8 = undefined;
+        // It answers nobody, and goes where the address may have it.
+        try expect.equal(is_spent, pair.server.send(pair.now, &buffer) == null);
+        var came: usize = 0;
+        var went: usize = 0;
+        for (0..200) |_| {
+            var small: [21]u8 = @splat(0x41);
+            came += small.len;
+            pair.bring(.server, &small);
+            while (pair.server.send(pair.now, &buffer)) |answer| went += answer.bytes.len;
+            try std.testing.expect(path.sent <= 3 * path.received);
+            try std.testing.expect(went <= 3 * came);
+        }
+        try std.testing.expect(!path.is_validated and went > 0);
+    }
+}
+
 test "a client goes to an address of the family it uses already, and to none that is no address" {
     const ip4: std.Io.net.Ip4Address = .{ .bytes = .{ 192, 0, 2, 9 }, .port = 5001 };
     const ip6: std.Io.net.Ip6Address = .{ .bytes = @as([15]u8, @splat(0x20)) ++ [1]u8{9}, .port = 5001 };
