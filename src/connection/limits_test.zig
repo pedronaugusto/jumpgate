@@ -660,7 +660,7 @@ test "a hello without transport parameters is refused with the alert that says s
     // The client's own id stands in them, and before it the number of their extension, 0x39: it becomes one nobody knows.
     const out = &pair.client.state.handshaking.levels.getPtr(.initial).out;
     const range = out.pending().?;
-    const hello = @constCast(out.peek(range, range.end - range.start));
+    const hello = @constCast(out.peek(range, std.math.maxInt(usize)));
     const own_id = std.mem.find(u8, hello, Pair.client_id.slice()).?;
     const at = std.mem.findLast(u8, hello[0..own_id], &.{ 0x00, 0x39 }).?;
     hello[at] = 0xfa;
