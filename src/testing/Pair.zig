@@ -78,6 +78,8 @@ pub const Setup = struct {
     gpa: std.mem.Allocator = std.testing.allocator,
     client: Settings = settings(1),
     server: Settings = settings(2),
+    /// What the client asks to speak. The server speaks `protocols`.
+    client_protocols: []const []const u8 = &protocols,
     /// Whether the client has a key, and the server asks for it.
     is_client_known: bool = false,
     /// Whether the client expects another key than the server has.
@@ -222,7 +224,7 @@ pub fn init(pair: *Pair, setup: Setup) !void {
         .tls = .{
             .identity = .none,
             .verify = .{ .raw_key = .{ .pins = &pair.server_pins } },
-            .alpn = &protocols,
+            .alpn = setup.client_protocols,
             .credentials = if (setup.is_client_known) &pair.client_credentials else &.{},
             .resumption = if (setup.cache) |cache| .{ .cache = cache } else null,
         },

@@ -641,3 +641,57 @@ test "once warm, a tick of datagrams both ways takes no memory" {
     }
     try expect.equal(before, counted.allocations);
 }
+
+test "two ends without a protocol in common part with the alert that says so" {
+    var pair: Pair = undefined;
+    try pair.init(.{ .client_protocols = &.{"another"} });
+    defer pair.deinit();
+    const ending = (try pair.wait(.server, .closed)).closed;
+    try std.testing.expect(ending == .fault and ending.fault == error.HandshakeFailed);
+    // `no_application_protocol`, in the codes RFC 9001 §8.1 has for alerts.
+    try expect.equal(wire.Code.fromAlert(120), (try pair.wait(.client, .closed)).closed.peer.transport.code);
+}
+
+test "a hello without transport parameters is refused with the alert that says so" {
+    var pair: Pair = undefined;
+    try pair.init(.{});
+    defer pair.deinit();
+    try pair.client.state.drive();
+    // The client's own id stands in them, and before it the number of their extension, 0x39: it becomes one nobody knows.
+    const out = &pair.client.state.handshaking.levels.getPtr(.initial).out;
+    const range = out.pending().?;
+    const hello = @constCast(out.peek(range, range.end - range.start));
+    const own_id = std.mem.find(u8, hello, Pair.client_id.slice()).?;
+    const at = std.mem.findLast(u8, hello[0..own_id], &.{ 0x00, 0x39 }).?;
+    hello[at] = 0xfa;
+    const ending = (try pair.wait(.server, .closed)).closed;
+    try std.testing.expect(ending == .fault and ending.fault == error.HandshakeFailed);
+    // `missing_extension` (RFC 9001 §8.2).
+    try expect.equal(wire.Code.fromAlert(109), (try pair.wait(.client, .closed)).closed.peer.transport.code);
+}
+
+test "an end that has closed answers with no more than three times what comes" {
+    for ([_]wire.Role{ .client, .server }) |role| for ([_]bool{ false, true }) |is_done| {
+        var pair: Pair = undefined;
+        try pair.init(.{});
+        defer pair.deinit();
+        if (is_done) try pair.handshake() else while (!pair.server.state.keyring.canWrite(.handshake)) try pair.step();
+        const end = pair.end(role);
+        end.close(pair.now, 7, &@as([128]u8, @splat('w')));
+        var buffer: [Connection.max_datagram_size]u8 = undefined;
+        // What it says by itself answers nobody.
+        while (end.send(pair.now, &buffer)) |_| {}
+        var came: usize = 0;
+        var went: usize = 0;
+        // Too short for a packet, and from the peer's address as far as anybody can tell.
+        for (0..200) |_| {
+            var small: [21]u8 = @splat(0x41);
+            came += small.len;
+            pair.bring(role, &small);
+            while (end.send(pair.now, &buffer)) |answer| went += answer.bytes.len;
+            try std.testing.expect(went <= 3 * came);
+        }
+        // The peer does hear of it, if its own packets come.
+        try std.testing.expect(went > 0);
+    };
+}
